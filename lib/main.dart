@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -295,7 +296,7 @@ String ctxShort(int? x) {
 
 List<InlineSpan> inl(String t, TextStyle s) {
   final out = <InlineSpan>[];
-  final re = RegExp(r'\*\*(.+?)\*\*|`([^`]+)`|\*([^*\s][^*]*?)\*');
+  final re = RegExp(r'\*\*(.+?)\*\*|`([^`]+)`|\*([^*\s][^*]*?)\*|\$(?!\s)([^$\n]+?)(?<!\s)\$');
   var pos = 0;
   for (final m in re.allMatches(t)) {
     if (m.start > pos) out.add(TextSpan(text: t.substring(pos, m.start), style: s));
@@ -303,8 +304,14 @@ List<InlineSpan> inl(String t, TextStyle s) {
       out.add(TextSpan(text: m[1], style: s.copyWith(fontWeight: FontWeight.w800)));
     } else if (m[2] != null) {
       out.add(TextSpan(text: m[2], style: s.copyWith(fontFamily: 'monospace', backgroundColor: Colors.black.withAlpha(50))));
-    } else {
+    } else if (m[3] != null) {
       out.add(TextSpan(text: m[3], style: s.copyWith(fontStyle: FontStyle.italic)));
+    } else {
+      final ex = m[4]!;
+      out.add(WidgetSpan(
+        alignment: PlaceholderAlignment.middle,
+        child: Math.tex(ex, textStyle: s, mathStyle: MathStyle.text, onErrorFallback: (e) => Text(ex, style: s)),
+      ));
     }
     pos = m.end;
   }
@@ -312,8 +319,49 @@ List<InlineSpan> inl(String t, TextStyle s) {
   return out;
 }
 
+List<Widget> para(String t, TextStyle st) {
+  final out = <Widget>[];
+  var spans = <InlineSpan>[];
+  void flush() {
+    if (spans.isEmpty) return;
+    final hasW = spans.any((x) => x is WidgetSpan);
+    final ts = TextSpan(children: spans, style: st);
+    out.add(hasW ? Text.rich(ts) : SelectableText.rich(ts));
+    spans = <InlineSpan>[];
+  }
+
+  final lines = t.trim().split('\n');
+  var prevBlank = false;
+  for (var j = 0; j < lines.length; j++) {
+    var l = lines[j];
+    if (RegExp(r'^\s*([-*_])\1{2,}\s*$').hasMatch(l)) {
+      flush();
+      out.add(Divider(height: 18, color: (st.color ?? Colors.grey).withAlpha(60)));
+      prevBlank = true;
+      continue;
+    }
+    final blank = l.trim().isEmpty;
+    if (blank && prevBlank) continue;
+    prevBlank = blank;
+    var s2 = st;
+    final h = RegExp(r'^#{1,6}\s+').firstMatch(l);
+    if (h != null) {
+      l = l.substring(h.end);
+      s2 = st.copyWith(fontWeight: FontWeight.w800, fontSize: 17);
+    }
+    l = l.replaceFirstMapped(RegExp(r'^(\s*)[-*]\s+'), (m) => '${m[1]}• ');
+    spans.addAll(inl(l, s2));
+    if (j < lines.length - 1) spans.add(TextSpan(text: '\n', style: s2));
+  }
+  flush();
+  return out;
+}
+
 Widget md(String t, Color col) {
   final st = TextStyle(color: col, height: 1.4, fontSize: 15.5);
+  t = t
+      .replaceAllMapped(RegExp(r'\\\[(.+?)\\\]', dotAll: true), (m) => '\$\$${m[1]}\$\$')
+      .replaceAllMapped(RegExp(r'\\\((.+?)\\\)'), (m) => '\$${m[1]}\$');
   final parts = t.split('```');
   final kids = <Widget>[];
   for (var i = 0; i < parts.length; i++) {
@@ -328,22 +376,22 @@ Widget md(String t, Color col) {
         decoration: BoxDecoration(color: Colors.black.withAlpha(60), borderRadius: BorderRadius.circular(12)),
         child: SelectableText(code.trimRight(), style: TextStyle(fontFamily: 'monospace', fontSize: 13, color: col)),
       ));
-    } else if (parts[i].trim().isNotEmpty) {
-      final spans = <InlineSpan>[];
-      final lines = parts[i].trim().split('\n');
-      for (var j = 0; j < lines.length; j++) {
-        var l = lines[j];
-        var s = st;
-        final h = RegExp(r'^#{1,6}\s+').firstMatch(l);
-        if (h != null) {
-          l = l.substring(h.end);
-          s = st.copyWith(fontWeight: FontWeight.w800, fontSize: 17);
+    } else {
+      final segs = parts[i].split(r'$$');
+      for (var k = 0; k < segs.length; k++) {
+        final seg = segs[k];
+        if (k.isOdd) {
+          kids.add(Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Math.tex(seg.trim(), textStyle: st.copyWith(fontSize: 18), mathStyle: MathStyle.display, onErrorFallback: (e) => Text(seg.trim(), style: st)),
+            ),
+          ));
+        } else if (seg.trim().isNotEmpty) {
+          kids.addAll(para(seg, st));
         }
-        l = l.replaceFirstMapped(RegExp(r'^(\s*)[-*]\s+'), (m) => '${m[1]}• ');
-        spans.addAll(inl(l, s));
-        if (j < lines.length - 1) spans.add(TextSpan(text: '\n', style: s));
       }
-      kids.add(SelectableText.rich(TextSpan(children: spans, style: st)));
     }
   }
   return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: kids);
@@ -605,6 +653,20 @@ class _TDState extends State<TypingDots> with SingleTickerProviderStateMixin {
       );
 }
 
+String _saved(Msg m) => m.atts.isEmpty ? m.text : '${m.text}\n${m.atts.map((a) => '📎 ${a.name}').join('  ')}';
+
+class ChatRec {
+  String id, title, prov, model;
+  int ts;
+  List<Msg> msgs;
+  ChatRec(this.id, this.title, this.prov, this.model, this.ts, this.msgs);
+  Map<String, dynamic> toJson() => {
+        'id': id, 't': title, 'p': prov, 'm': model, 'ts': ts,
+        'msgs': [for (final m in msgs) {'r': m.role, 'c': _saved(m)}],
+      };
+  static ChatRec fromJson(Map j) => ChatRec(j['id'], j['t'], j['p'], j['m'], j['ts'], [for (final m in j['msgs']) Msg(m['r'], m['c'])]);
+}
+
 class Chat extends StatefulWidget {
   const Chat({super.key});
   @override
@@ -613,6 +675,9 @@ class Chat extends StatefulWidget {
 
 class _ChatState extends State<Chat> {
   final hist = <Msg>[];
+  final chats = <ChatRec>[];
+  final sk = GlobalKey<ScaffoldState>();
+  String chatId = DateTime.now().microsecondsSinceEpoch.toString();
   final atts = <Att>[];
   final ctl = TextEditingController();
   final scroll = ScrollController();
@@ -639,14 +704,56 @@ class _ChatState extends State<Chat> {
     final last = sp.getString('cur');
     cur = provs.firstWhere((p) => p.id == last, orElse: () => provs.first);
     themeMode.value = ThemeMode.values.firstWhere((e) => e.name == sp.getString('theme'), orElse: () => ThemeMode.system);
+    try {
+      final raw = sp.getString('chats');
+      if (raw != null) chats.addAll([for (final j in jsonDecode(raw)) ChatRec.fromJson(j)]);
+    } catch (_) {}
     setState(() {});
   }
 
-  Future<void> cycleTheme() async {
-    final n = {ThemeMode.system: ThemeMode.light, ThemeMode.light: ThemeMode.dark, ThemeMode.dark: ThemeMode.system}[themeMode.value]!;
-    themeMode.value = n;
-    (await SharedPreferences.getInstance()).setString('theme', n.name);
-    snack(n == ThemeMode.system ? 'Тема: как в телефоне' : n == ThemeMode.light ? 'Тема: светлая' : 'Тема: тёмная');
+  Future<void> setTheme(ThemeMode m) async {
+    themeMode.value = m;
+    (await SharedPreferences.getInstance()).setString('theme', m.name);
+  }
+
+  Future<void> persist() async {
+    (await SharedPreferences.getInstance()).setString('chats', jsonEncode(chats.map((c) => c.toJson()).toList()));
+  }
+
+  void saveChat() {
+    if (hist.isEmpty) return;
+    final first = hist.firstWhere((m) => m.role == 'user', orElse: () => hist.first).text.replaceAll('\n', ' ');
+    final title = first.length > 40 ? '${first.substring(0, 40)}…' : first;
+    chats.removeWhere((c) => c.id == chatId);
+    chats.insert(0, ChatRec(chatId, title, cur.id, cur.model, DateTime.now().millisecondsSinceEpoch, List.of(hist)));
+    if (chats.length > 50) chats.removeLast();
+    persist();
+  }
+
+  void newChat() => setState(() {
+        hist.clear();
+        atts.clear();
+        chatId = DateTime.now().microsecondsSinceEpoch.toString();
+      });
+
+  void openChat(ChatRec r) => setState(() {
+        hist
+          ..clear()
+          ..addAll(r.msgs);
+        atts.clear();
+        chatId = r.id;
+        cur = provs.firstWhere((p) => p.id == r.prov, orElse: () => cur);
+      });
+
+  void deleteChat(ChatRec r) {
+    setState(() {
+      chats.removeWhere((c) => c.id == r.id);
+      if (r.id == chatId) {
+        hist.clear();
+        chatId = DateTime.now().microsecondsSinceEpoch.toString();
+      }
+    });
+    persist();
   }
 
   void toBottom() => WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -753,6 +860,7 @@ class _ChatState extends State<Chat> {
     } catch (e) {
       hist.add(Msg('assistant', 'Ошибка: $e'));
     }
+    saveChat();
     setState(() => busy = false);
     toBottom();
   }
@@ -788,9 +896,10 @@ class _ChatState extends State<Chat> {
   Widget header(BuildContext c) {
     final cs = Theme.of(c).colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 4, 4),
+      padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
       child: Column(children: [
         Row(children: [
+          IconButton(icon: const Icon(Icons.menu_rounded), tooltip: 'Меню', onPressed: () => sk.currentState?.openDrawer()),
           PopupMenuButton<Prov>(
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
             onSelected: (p) async {
@@ -821,34 +930,121 @@ class _ChatState extends State<Chat> {
             ),
           ),
           const Spacer(),
-          ValueListenableBuilder<ThemeMode>(
-            valueListenable: themeMode,
-            builder: (_, m, __) => IconButton(
-              icon: Icon(m == ThemeMode.system ? Icons.brightness_auto : m == ThemeMode.light ? Icons.light_mode : Icons.dark_mode),
-              tooltip: 'Тема',
-              onPressed: cycleTheme,
-            ),
-          ),
-          IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Очистить', onPressed: () => setState(hist.clear)),
-          IconButton(icon: const Icon(Icons.key_rounded), tooltip: 'Ключи', onPressed: settings),
+          IconButton(icon: const Icon(Icons.add_comment_outlined), tooltip: 'Новый чат', onPressed: newChat),
         ]),
         Align(
           alignment: Alignment.centerLeft,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: MediaQuery.of(c).size.width - 40),
-            child: ActionChip(
-              avatar: Icon(Icons.tune, size: 18, color: cs.primary),
-              label: Row(mainAxisSize: MainAxisSize.min, children: [
-                Flexible(child: Text(cur.model, overflow: TextOverflow.ellipsis)),
-                const SizedBox(width: 10),
-                modIcons(c, cur.mods, size: 15),
-              ]),
-              onPressed: pickModel,
-              shape: StadiumBorder(side: BorderSide(color: cs.outlineVariant)),
+          child: Padding(
+            padding: const EdgeInsets.only(left: 12),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: MediaQuery.of(c).size.width - 40),
+              child: ActionChip(
+                avatar: Icon(Icons.tune, size: 18, color: cs.primary),
+                label: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Flexible(child: Text(cur.model, overflow: TextOverflow.ellipsis)),
+                  const SizedBox(width: 10),
+                  modIcons(c, cur.mods, size: 15),
+                ]),
+                onPressed: pickModel,
+                shape: StadiumBorder(side: BorderSide(color: cs.outlineVariant)),
+              ),
             ),
           ),
         ),
       ]),
+    );
+  }
+
+  Widget drawer(BuildContext c) {
+    final cs = Theme.of(c).colorScheme;
+    return Drawer(
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.horizontal(right: Radius.circular(28))),
+      child: SafeArea(
+        child: Column(children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
+            child: Row(children: [
+              Container(width: 36, height: 36, decoration: const BoxDecoration(gradient: brand, shape: BoxShape.circle), child: const Icon(Icons.auto_awesome, color: Colors.white, size: 20)),
+              const SizedBox(width: 12),
+              Text('Free AI', style: Theme.of(c).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800)),
+            ]),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            child: SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: () {
+                  Navigator.pop(c);
+                  newChat();
+                },
+                icon: const Icon(Icons.add),
+                label: const Text('Новый чат'),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
+            child: Align(alignment: Alignment.centerLeft, child: Text('ЧАТЫ', style: TextStyle(fontSize: 12, letterSpacing: 1.2, color: cs.onSurfaceVariant))),
+          ),
+          Expanded(
+            child: chats.isEmpty
+                ? Center(child: Text('Пока пусто', style: TextStyle(color: cs.onSurfaceVariant)))
+                : ListView.builder(
+                    itemCount: chats.length,
+                    itemBuilder: (_, i) {
+                      final r = chats[i];
+                      final p = provs.firstWhere((x) => x.id == r.prov, orElse: () => provs.first);
+                      return ListTile(
+                        selected: r.id == chatId,
+                        selectedTileColor: cs.primaryContainer.withAlpha(120),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                        contentPadding: const EdgeInsets.only(left: 14, right: 2),
+                        leading: CircleAvatar(radius: 6, backgroundColor: pc(p)),
+                        title: Text(r.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(r.model, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11)),
+                        trailing: IconButton(icon: const Icon(Icons.delete_outline, size: 20), onPressed: () => deleteChat(r)),
+                        onTap: () {
+                          Navigator.pop(c);
+                          openChat(r);
+                        },
+                      );
+                    },
+                  ),
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Align(alignment: Alignment.centerLeft, child: Text('НАСТРОЙКИ', style: TextStyle(fontSize: 12, letterSpacing: 1.2, color: cs.onSurfaceVariant))),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: ValueListenableBuilder<ThemeMode>(
+              valueListenable: themeMode,
+              builder: (_, m, __) => SegmentedButton<ThemeMode>(
+                showSelectedIcon: false,
+                style: const ButtonStyle(visualDensity: VisualDensity.compact),
+                segments: const [
+                  ButtonSegment(value: ThemeMode.system, label: Text('Авто', style: TextStyle(fontSize: 12))),
+                  ButtonSegment(value: ThemeMode.light, label: Text('Светлая', style: TextStyle(fontSize: 12))),
+                  ButtonSegment(value: ThemeMode.dark, label: Text('Тёмная', style: TextStyle(fontSize: 12))),
+                ],
+                selected: {m},
+                onSelectionChanged: (v) => setTheme(v.first),
+              ),
+            ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.key_rounded),
+            title: const Text('Ключи API'),
+            onTap: () {
+              Navigator.pop(c);
+              settings();
+            },
+          ),
+          const SizedBox(height: 6),
+        ]),
+      ),
     );
   }
 
@@ -1028,6 +1224,8 @@ class _ChatState extends State<Chat> {
   Widget build(BuildContext c) {
     final dark = Theme.of(c).brightness == Brightness.dark;
     return Scaffold(
+      key: sk,
+      drawer: drawer(c),
       body: Container(
         decoration: BoxDecoration(
           gradient: LinearGradient(
@@ -1081,30 +1279,13 @@ class Settings extends StatelessWidget {
                 (await SharedPreferences.getInstance()).setString('k_${p.id}', p.key);
               },
             ),
-            const SizedBox(height: 10),
-            TextFormField(
-              initialValue: p.model,
-              decoration: InputDecoration(
-                labelText: 'Модель',
-                prefixIcon: const Icon(Icons.tune),
-                filled: true,
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-              ),
-              onChanged: (v) async {
-                p.model = v.trim();
-                p.mods = guessMods(p, p.model);
-                final sp = await SharedPreferences.getInstance();
-                sp.setString('m_${p.id}', p.model);
-                sp.setStringList('mm_${p.id}', p.mods.toList());
-              },
-            ),
           ]),
         ),
       );
 
   @override
   Widget build(BuildContext c) => Scaffold(
-        appBar: AppBar(title: const Text('Ключи и модели', style: TextStyle(fontWeight: FontWeight.w700))),
+        appBar: AppBar(title: const Text('Ключи API', style: TextStyle(fontWeight: FontWeight.w700))),
         body: ListView(padding: const EdgeInsets.all(16), children: [
           for (var i = 0; i < provs.length; i++) pop(card(c, provs[i]), ms: 300 + i * 90),
         ]),
