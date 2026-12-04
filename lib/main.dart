@@ -14,7 +14,7 @@ class Prov {
 
 // Модели можно менять в настройках: бесплатные списки у сервисов обновляются.
 final provs = <Prov>[
-  Prov('gemini', 'Google Gemini', 'https://generativelanguage.googleapis.com/v1beta/models', 'gemini-2.0-flash', 'aistudio.google.com/apikey', gemini: true),
+  Prov('gemini', 'Google Gemini', 'https://generativelanguage.googleapis.com/v1beta/models', 'gemini-3.8-flash', 'aistudio.google.com/apikey', gemini: true),
   Prov('groq', 'Groq (Llama)', 'https://api.groq.com/openai/v1/chat/completions', 'llama-3.3-70b-versatile', 'console.groq.com/keys'),
   Prov('mistral', 'Mistral', 'https://api.mistral.ai/v1/chat/completions', 'mistral-small-latest', 'console.mistral.ai/api-keys'),
   Prov('openrouter', 'OpenRouter (free)', 'https://openrouter.ai/api/v1/chat/completions', 'meta-llama/llama-3.3-70b-instruct:free', 'openrouter.ai/keys'),
@@ -44,6 +44,89 @@ Future<String> ask(Prov p, List<Map<String, String>> h) async {
   return p.gemini
       ? j['candidates'][0]['content']['parts'][0]['text']
       : j['choices'][0]['message']['content'];
+}
+
+Future<List<String>> listModels(Prov p) async {
+  final head = <String, String>{};
+  late Uri uri;
+  if (p.gemini) {
+    head['x-goog-api-key'] = p.key;
+    uri = Uri.parse('${p.url}?pageSize=200');
+  } else {
+    head['Authorization'] = 'Bearer ${p.key}';
+    uri = Uri.parse(p.url.replaceFirst('/chat/completions', '/models'));
+  }
+  final r = await http.get(uri, headers: head);
+  final j = jsonDecode(utf8.decode(r.bodyBytes));
+  if (r.statusCode != 200) throw (j['error'] is Map ? j['error']['message'] : r.body);
+  final out = <String>[];
+  if (p.gemini) {
+    for (final m in j['models']) {
+      final ms = (m['supportedGenerationMethods'] ?? []) as List;
+      if (ms.contains('generateContent')) out.add(m['name'].toString().replaceFirst('models/', ''));
+    }
+  } else {
+    for (final m in j['data']) {
+      out.add(m['id'].toString());
+    }
+  }
+  out.sort();
+  return out;
+}
+
+class ModelPicker extends StatefulWidget {
+  final Prov p;
+  const ModelPicker(this.p, {super.key});
+  @override
+  State<ModelPicker> createState() => _MPState();
+}
+
+class _MPState extends State<ModelPicker> {
+  List<String> all = [];
+  String q = '';
+  bool loading = true;
+  String? err;
+
+  @override
+  void initState() {
+    super.initState();
+    listModels(widget.p).then((v) {
+      if (mounted) setState(() { all = v; loading = false; });
+    }).catchError((e) {
+      if (mounted) setState(() { err = '$e'; loading = false; });
+    });
+  }
+
+  @override
+  Widget build(BuildContext c) {
+    final list = all.where((m) => m.toLowerCase().contains(q.toLowerCase())).toList();
+    return SizedBox(
+      height: MediaQuery.of(c).size.height * .8,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(12, 12, 12, MediaQuery.of(c).viewInsets.bottom),
+        child: Column(children: [
+          TextField(
+            decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Поиск или своя модель', border: OutlineInputBorder()),
+            onChanged: (v) => setState(() => q = v),
+          ),
+          if (loading) const Padding(padding: EdgeInsets.all(16), child: CircularProgressIndicator()),
+          if (err != null) Padding(padding: const EdgeInsets.all(8), child: Text('Не удалось загрузить список: $err')),
+          if (q.trim().isNotEmpty)
+            ListTile(leading: const Icon(Icons.edit), title: Text('Использовать: ${q.trim()}'), onTap: () => Navigator.pop(c, q.trim())),
+          Expanded(
+            child: ListView.builder(
+              itemCount: list.length,
+              itemBuilder: (_, i) => ListTile(
+                title: Text(list[i]),
+                trailing: list[i] == widget.p.model ? const Icon(Icons.check) : null,
+                onTap: () => Navigator.pop(c, list[i]),
+              ),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
 }
 
 class App extends StatelessWidget {
@@ -114,6 +197,19 @@ class _ChatState extends State<Chat> {
     toBottom();
   }
 
+  Future<void> pickModel() async {
+    if (cur.key.isEmpty) {
+      await settings();
+      if (cur.key.isEmpty) return;
+    }
+    final m = await showModalBottomSheet<String>(
+        context: context, isScrollControlled: true, builder: (_) => ModelPicker(cur));
+    if (m != null) {
+      setState(() => cur.model = m);
+      (await SharedPreferences.getInstance()).setString('m_${cur.id}', m);
+    }
+  }
+
   Future<void> settings() async {
     await Navigator.push(context, MaterialPageRoute(builder: (_) => const Settings()));
     setState(() {});
@@ -130,6 +226,14 @@ class _ChatState extends State<Chat> {
               setState(() => cur = p!);
               (await SharedPreferences.getInstance()).setString('cur', p!.id);
             },
+          ),
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(40),
+            child: TextButton.icon(
+              onPressed: pickModel,
+              icon: const Icon(Icons.tune, size: 18),
+              label: Text('Модель: ${cur.model}', overflow: TextOverflow.ellipsis),
+            ),
           ),
           actions: [
             IconButton(icon: const Icon(Icons.delete_outline), onPressed: () => setState(hist.clear)),
