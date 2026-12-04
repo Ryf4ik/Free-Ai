@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:file_picker/file_picker.dart';
+import 'package:file_selector/file_selector.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -683,10 +683,9 @@ class _ChatState extends State<Chat> {
   }
 
   Future<void> pickFiles() async {
-    final r = await FilePicker.platform.pickFiles(withData: true, allowMultiple: true);
-    if (r == null) return;
-    for (final f in r.files) {
-      if (f.bytes != null) await addAtt(f.name, f.bytes!, mimeOf(f.name));
+    final files = await openFiles();
+    for (final f in files) {
+      await addAtt(f.name, await f.readAsBytes(), mimeOf(f.name));
     }
   }
 
