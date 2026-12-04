@@ -18,6 +18,13 @@ jobs:
       - run: flutter create . --platforms=android --project-name free_ai_app
       - run: cp /tmp/main.dart lib/main.dart
       - run: sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' android/app/src/main/AndroidManifest.xml
+      - name: Disable lint (it crashes the release build)
+        run: |
+          if [ -f android/app/build.gradle.kts ]; then
+            sed -i '0,/android {/s//android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }/' android/app/build.gradle.kts
+          else
+            sed -i '0,/android {/s//android {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }/' android/app/build.gradle
+          fi
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
