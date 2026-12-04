@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -37,7 +38,8 @@ class Att {
 }
 
 class Msg {
-  final String role, text;
+  final String role;
+  String text;
   final List<Att> atts;
   Msg(this.role, this.text, [this.atts = const []]);
 }
@@ -90,10 +92,11 @@ String _txt(Msg m, bool full) {
   return b.toString();
 }
 
-Future<String> ask(Prov p, List<Msg> h) async {
+http.Request _req(Prov p, List<Msg> h) {
   final head = {'Content-Type': 'application/json'};
   final last = h.length - 1;
-  http.Response r;
+  late Uri uri;
+  late Map<String, dynamic> body;
   if (p.gemini) {
     head['x-goog-api-key'] = p.key;
     final contents = [
@@ -108,7 +111,8 @@ Future<String> ask(Prov p, List<Msg> h) async {
           ]
         }
     ];
-    r = await http.post(Uri.parse('${p.url}/${p.model}:generateContent'), headers: head, body: jsonEncode({'contents': contents}));
+    uri = Uri.parse('${p.url}/${p.model}:streamGenerateContent?alt=sse');
+    body = {'contents': contents};
   } else {
     head['Authorization'] = 'Bearer ${p.key}';
     final msgs = [
@@ -124,11 +128,54 @@ Future<String> ask(Prov p, List<Msg> h) async {
               : _txt(h[i], i == last)
         }
     ];
-    r = await http.post(Uri.parse(p.url), headers: head, body: jsonEncode({'model': p.model, 'messages': msgs}));
+    uri = Uri.parse(p.url);
+    body = {'model': p.model, 'messages': msgs, 'stream': true};
   }
-  final j = jsonDecode(utf8.decode(r.bodyBytes));
-  if (r.statusCode != 200) throw (j['error'] is Map ? j['error']['message'] : r.body);
-  return p.gemini ? j['candidates'][0]['content']['parts'][0]['text'] : j['choices'][0]['message']['content'];
+  return http.Request('POST', uri)
+    ..headers.addAll(head)
+    ..body = jsonEncode(body);
+}
+
+// Потоковый ответ: куски текста приходят по мере генерации.
+Stream<String> askStream(Prov p, List<Msg> h) async* {
+  final client = http.Client();
+  try {
+    final res = await client.send(_req(p, h));
+    if (res.statusCode != 200) {
+      final b = await res.stream.bytesToString();
+      var m = b;
+      try {
+        final j = jsonDecode(b);
+        final e = j is List ? j[0]['error'] : j['error'];
+        if (e is Map) m = '${e['message']}';
+      } catch (_) {}
+      throw m;
+    }
+    final lines = res.stream.transform(utf8.decoder).transform(const LineSplitter());
+    await for (final line in lines) {
+      if (!line.startsWith('data:')) continue;
+      final d = line.substring(5).trim();
+      if (d.isEmpty || d == '[DONE]') continue;
+      try {
+        final j = jsonDecode(d);
+        String t = '';
+        if (p.gemini) {
+          final parts = j['candidates']?[0]?['content']?['parts'];
+          if (parts is List) {
+            for (final x in parts) {
+              if (x['thought'] != true && x['text'] is String) t += x['text'];
+            }
+          }
+        } else {
+          final c = j['choices']?[0]?['delta']?['content'];
+          if (c is String) t = c;
+        }
+        if (t.isNotEmpty) yield t;
+      } catch (_) {}
+    }
+  } finally {
+    client.close();
+  }
 }
 
 class MInfo {
@@ -848,20 +895,57 @@ class _ChatState extends State<Chat> {
     if (t.isEmpty) t = 'Опиши вложение.';
     HapticFeedback.lightImpact();
     ctl.clear();
+    final myId = chatId;
+    final reply = Msg('assistant', '');
     setState(() {
       hist.add(Msg('user', t, List.of(atts)));
       atts.clear();
+      hist.add(reply);
       busy = true;
     });
     toBottom();
-    try {
-      final a = await ask(cur, hist);
-      hist.add(Msg('assistant', a));
-    } catch (e) {
-      hist.add(Msg('assistant', 'Ошибка: $e'));
+    final ctx = hist.sublist(0, hist.length - 1);
+    var pending = '';
+    var streamDone = false;
+    Object? error;
+    final drained = Completer<void>();
+    String take(String x, int n) {
+      var e = math.min(n, x.length);
+      if (e < x.length && e > 0 && x.codeUnitAt(e - 1) >= 0xD800 && x.codeUnitAt(e - 1) <= 0xDBFF) e++;
+      return x.substring(0, e);
     }
-    saveChat();
-    setState(() => busy = false);
+
+    final timer = Timer.periodic(const Duration(milliseconds: 25), (tm) {
+      if (pending.isNotEmpty) {
+        final n = pending.length > 300 ? pending.length ~/ 8 : pending.length > 80 ? 5 : 2;
+        final chunk = take(pending, n);
+        pending = pending.substring(chunk.length);
+        reply.text += chunk;
+        if (mounted) setState(() {});
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (scroll.hasClients && scroll.position.maxScrollExtent - scroll.offset < 180) {
+            scroll.jumpTo(scroll.position.maxScrollExtent);
+          }
+        });
+      } else if (streamDone) {
+        tm.cancel();
+        drained.complete();
+      }
+    });
+    try {
+      await for (final d in askStream(cur, ctx)) {
+        pending += d;
+      }
+    } catch (e) {
+      error = e;
+    }
+    streamDone = true;
+    await drained.future;
+    timer.cancel();
+    if (error != null) reply.text += '${reply.text.isEmpty ? '' : '\n\n'}Ошибка: $error';
+    if (reply.text.isEmpty) reply.text = '(пустой ответ)';
+    if (chatId == myId) saveChat();
+    if (mounted) setState(() => busy = false);
     toBottom();
   }
 
@@ -1130,9 +1214,8 @@ class _ChatState extends State<Chat> {
         key: const ValueKey('m'),
         controller: scroll,
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-        itemCount: hist.length + (busy ? 1 : 0),
+        itemCount: hist.length,
         itemBuilder: (_, i) {
-          if (i == hist.length) return Align(alignment: Alignment.centerLeft, child: bubble(c, false, const TypingDots()));
           final m = hist[i];
           final u = m.role == 'user';
           final content = u
@@ -1140,8 +1223,8 @@ class _ChatState extends State<Chat> {
                   if (m.atts.isNotEmpty) Padding(padding: const EdgeInsets.only(bottom: 8), child: Wrap(spacing: 6, runSpacing: 6, children: m.atts.map((a) => thumb(a)).toList())),
                   md(m.text, Colors.white),
                 ])
-              : md(m.text, Theme.of(c).colorScheme.onSurface);
-          return pop(Align(alignment: u ? Alignment.centerRight : Alignment.centerLeft, child: bubble(c, u, content, copy: u ? null : m.text)));
+              : (m.text.isEmpty ? const TypingDots() : md(m.text, Theme.of(c).colorScheme.onSurface));
+          return pop(Align(alignment: u ? Alignment.centerRight : Alignment.centerLeft, child: bubble(c, u, content, copy: (u || m.text.isEmpty) ? null : m.text)));
         },
       );
 
