@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_selector/file_selector.dart';
@@ -10,7 +11,11 @@ import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
-void main() => runApp(const App());
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  GestureBinding.instance.resamplingEnabled = true;
+  runApp(const App());
+}
 
 class Prov {
   final String id, name, url, keyUrl;
@@ -30,7 +35,7 @@ final provs = <Prov>[
 ];
 
 final themeMode = ValueNotifier<ThemeMode>(ThemeMode.system);
-int typeSpeed = 2; // 1 медленно, 2 нормально, 3 быстро, 4 мгновенно
+int typeSpeed = 1; // фиксированная небольшая скорость печати (1 медленно ... 4 мгновенно)
 String sysPrompt = '';
 
 class Att {
@@ -341,7 +346,7 @@ Color pc(Prov p) => const {
     }[p.id] ??
     Colors.deepPurple;
 
-Widget pop(Widget child, {int ms = 380}) => TweenAnimationBuilder<double>(
+Widget pop(Widget child, {int ms = 280}) => TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: Duration(milliseconds: ms),
       curve: Curves.easeOutCubic,
@@ -351,7 +356,7 @@ Widget pop(Widget child, {int ms = 380}) => TweenAnimationBuilder<double>(
 
 Route<T> fade<T>(Widget w) => PageRouteBuilder<T>(
       pageBuilder: (_, __, ___) => w,
-      transitionDuration: const Duration(milliseconds: 300),
+      transitionDuration: const Duration(milliseconds: 220),
       transitionsBuilder: (_, a, __, ch) => FadeTransition(
         opacity: a,
         child: SlideTransition(
@@ -700,6 +705,12 @@ ThemeData _theme(Brightness b) => ThemeData(
       snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
     );
 
+class _SmoothScroll extends MaterialScrollBehavior {
+  const _SmoothScroll();
+  @override
+  ScrollPhysics getScrollPhysics(BuildContext context) => const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
+}
+
 ThemeData _palTheme(Pal p) {
   final cs = ColorScheme.fromSeed(seedColor: p.a, brightness: p.dark ? Brightness.dark : Brightness.light).copyWith(
     primary: p.a,
@@ -736,6 +747,7 @@ class App extends StatelessWidget {
           return MaterialApp(
             title: 'Free AI',
             debugShowCheckedModeBanner: false,
+            scrollBehavior: const _SmoothScroll(),
             theme: p != null ? _palTheme(p) : _theme(Brightness.light),
             darkTheme: p != null ? _palTheme(p) : _theme(Brightness.dark),
             themeMode: p != null ? (p.dark ? ThemeMode.dark : ThemeMode.light) : themeMode.value,
@@ -838,8 +850,7 @@ class _ChatState extends State<Chat> {
     final last = sp.getString('cur');
     cur = provs.firstWhere((p) => p.id == last, orElse: () => provs.first);
     themeMode.value = ThemeMode.values.firstWhere((e) => e.name == sp.getString('theme'), orElse: () => ThemeMode.system);
-    typeSpeed = sp.getInt('speed') ?? 2;
-    fontScale.value = sp.getDouble('fs') ?? 1.0;
+    fontScale.value = 1.0;
     final pid = sp.getString('pal') ?? 'aurora';
     applyBrand(pid);
     paletteId.value = pid;
@@ -1043,23 +1054,39 @@ class _ChatState extends State<Chat> {
       return x.substring(0, e);
     }
 
-    final timer = Timer.periodic(const Duration(milliseconds: 40), (tm) {
+    // Печать привязана к кадрам экрана и ко времени: плавно на любой частоте (60/90/120/144 Гц).
+    var alive = true;
+    var lastTs = Duration.zero;
+    var acc = 0.0;
+    void frame(Duration ts) {
+      if (!alive) return;
+      final dt = lastTs == Duration.zero ? 0.016 : math.min(0.1, (ts - lastTs).inMicroseconds / 1e6);
+      lastTs = ts;
       if (_pending.isNotEmpty) {
-        final n = math.max(1, math.min(typeSpeed >= 4 ? 400 : 90, (typeSpeed >= 4 ? 60 : const [0, 2, 5, 12][typeSpeed]) + _pending.length ~/ 25));
-        final chunk = take(_pending, n);
-        _pending = _pending.substring(chunk.length);
-        reply.text += chunk;
-        if (mounted) setState(() {});
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (scroll.hasClients && scroll.position.maxScrollExtent - scroll.offset < 180) {
-            scroll.jumpTo(scroll.position.maxScrollExtent);
-          }
-        });
+        final cps = (typeSpeed >= 4 ? 2500.0 : const [0.0, 50.0, 125.0, 300.0][typeSpeed]) + _pending.length * 1.0;
+        acc += dt * cps;
+        final n = acc.floor();
+        if (n > 0) {
+          acc -= n;
+          final chunk = take(_pending, math.min(n, typeSpeed >= 4 ? 400 : 90));
+          _pending = _pending.substring(chunk.length);
+          reply.text += chunk;
+          if (mounted) setState(() {});
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (scroll.hasClients && scroll.position.maxScrollExtent - scroll.offset < 180) {
+              scroll.jumpTo(scroll.position.maxScrollExtent);
+            }
+          });
+        }
       } else if (streamDone) {
-        tm.cancel();
+        alive = false;
         drained.complete();
+        return;
       }
-    });
+      WidgetsBinding.instance.scheduleFrameCallback(frame);
+    }
+
+    WidgetsBinding.instance.scheduleFrameCallback(frame);
     _sub = askStream(cur, ctx).listen(
       (d) => _pending += d,
       onError: (e) {
@@ -1074,7 +1101,7 @@ class _ChatState extends State<Chat> {
     await fin.future;
     streamDone = true;
     await drained.future;
-    timer.cancel();
+    alive = false;
     reply.live = false;
     if (error != null) reply.text += '${reply.text.isEmpty ? '' : '\n\n'}Ошибка: $error';
     if (reply.text.isEmpty) reply.text = _stopped ? '(остановлено)' : '(пустой ответ)';
@@ -1418,37 +1445,15 @@ class _ChatState extends State<Chat> {
             ),
           ),
           ListTile(
+            leading: const Icon(Icons.speed_rounded),
+            title: const Text('Частота экрана'),
+            subtitle: Text('${View.of(c).display.refreshRate.round()} Гц · приложение просит максимум', style: const TextStyle(fontSize: 11)),
+          ),
+          ListTile(
             leading: const Icon(Icons.palette_outlined),
             title: const Text('Тема оформления'),
             subtitle: Text(palOf(paletteId.value)?.name ?? 'Aurora (авто, светлая, тёмная)', style: const TextStyle(fontSize: 11)),
             onTap: pickPalette,
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 4, 12, 0),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text('Скорость печати: ${const ['', 'медленно', 'нормально', 'быстро', 'мгновенно'][typeSpeed]}', style: const TextStyle(fontSize: 13)),
-            ),
-          ),
-          Slider(
-            value: typeSpeed.toDouble(),
-            min: 1,
-            max: 4,
-            divisions: 3,
-            onChanged: (v) => setState(() => typeSpeed = v.round()),
-            onChangeEnd: (v) async => (await SharedPreferences.getInstance()).setInt('speed', v.round()),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 12, 0),
-            child: Align(alignment: Alignment.centerLeft, child: Text('Размер текста: ${(fontScale.value * 100).round()}%', style: const TextStyle(fontSize: 13))),
-          ),
-          Slider(
-            value: fontScale.value,
-            min: 0.85,
-            max: 1.4,
-            divisions: 11,
-            onChanged: (v) => setState(() => fontScale.value = v),
-            onChangeEnd: (v) async => (await SharedPreferences.getInstance()).setDouble('fs', v),
           ),
           ListTile(
             leading: const Icon(Icons.psychology_alt_outlined),
@@ -1665,7 +1670,7 @@ class _ChatState extends State<Chat> {
         child: SafeArea(
           child: Column(children: [
             header(c),
-            Expanded(child: AnimatedSwitcher(duration: const Duration(milliseconds: 300), child: hist.isEmpty && !busy ? empty(c) : msgs(c))),
+            Expanded(child: AnimatedSwitcher(duration: const Duration(milliseconds: 220), child: hist.isEmpty && !busy ? empty(c) : msgs(c))),
             input(c),
           ]),
         ),
