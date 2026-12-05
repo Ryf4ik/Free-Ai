@@ -1445,11 +1445,6 @@ class _ChatState extends State<Chat> {
             ),
           ),
           ListTile(
-            leading: const Icon(Icons.speed_rounded),
-            title: const Text('Частота экрана'),
-            subtitle: Text('${View.of(c).display.refreshRate.round()} Гц · приложение просит максимум', style: const TextStyle(fontSize: 11)),
-          ),
-          ListTile(
             leading: const Icon(Icons.palette_outlined),
             title: const Text('Тема оформления'),
             subtitle: Text(palOf(paletteId.value)?.name ?? 'Aurora (авто, светлая, тёмная)', style: const TextStyle(fontSize: 11)),
