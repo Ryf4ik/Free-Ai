@@ -29,6 +29,37 @@ jobs:
         run: |
           mkdir -p ~/.android
           base64 -d debug.keystore.b64 > ~/.android/debug.keystore
+      - name: Max refresh rate (ask Android for 90/120/144 Hz)
+        run: |
+          f=$(find android/app/src/main -name 'MainActivity.kt' | head -1)
+          [ -n "$f" ] || exit 0
+          pkg=$(grep -m1 '^package' "$f" | awk '{print $2}')
+          cat > "$f" <<EOF
+          package $pkg
+
+          import android.os.Bundle
+          import io.flutter.embedding.android.FlutterActivity
+
+          class MainActivity : FlutterActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  try {
+                      val display = windowManager.defaultDisplay
+                      val cur = display.mode
+                      val best = display.supportedModes
+                          .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                          .maxByOrNull { it.refreshRate }
+                      if (best != null) {
+                          val lp = window.attributes
+                          lp.preferredDisplayModeId = best.modeId
+                          lp.preferredRefreshRate = best.refreshRate
+                          window.attributes = lp
+                      }
+                  } catch (e: Throwable) {
+                  }
+              }
+          }
+          EOF
       - run: flutter pub get
       - run: flutter build apk --release --build-number=${{ github.run_number }}
       - uses: actions/upload-artifact@v4
