@@ -37,6 +37,7 @@ final provs = <Prov>[
 final themeMode = ValueNotifier<ThemeMode>(ThemeMode.system);
 int typeSpeed = 1; // фиксированная небольшая скорость печати (1 медленно ... 4 мгновенно)
 String sysPrompt = '';
+bool webSearch = false;
 
 class Att {
   final String name, mime, kind;
@@ -48,6 +49,7 @@ class Msg {
   final String role;
   String text;
   bool live = false;
+  String extra = '';
   final List<Att> atts;
   Msg(this.role, this.text, [this.atts = const []]);
 }
@@ -97,6 +99,46 @@ String _txt(Msg m, bool full) {
       b.write('\n[вложение: ${a.name}]');
     }
   }
+  if (full && m.extra.isNotEmpty) b.write('\n\n${m.extra}');
+  return b.toString();
+}
+
+Future<String> fetchPage(String u) async {
+  final r = await http.get(Uri.parse(u), headers: {'User-Agent': 'Mozilla/5.0 (Android) FreeAI'}).timeout(const Duration(seconds: 15));
+  if (r.statusCode != 200) throw 'HTTP ${r.statusCode}';
+  var t = utf8.decode(r.bodyBytes, allowMalformed: true);
+  t = t
+      .replaceAll(RegExp(r'<(script|style|noscript|svg)[^>]*>.*?</\1>', dotAll: true, caseSensitive: false), ' ')
+      .replaceAll(RegExp(r'<[^>]+>'), ' ')
+      .replaceAll('&nbsp;', ' ')
+      .replaceAll('&amp;', '&')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  return t.length > 12000 ? t.substring(0, 12000) : t;
+}
+
+Future<String> wikiSearch(String q) async {
+  final lang = RegExp(r'[а-яё]', caseSensitive: false).hasMatch(q) ? 'ru' : 'en';
+  final qq = q.length > 100 ? q.substring(0, 100) : q;
+  final head = {'User-Agent': 'FreeAI/1.0'};
+  final r = await http
+      .get(Uri.parse('https://$lang.wikipedia.org/w/api.php?action=query&list=search&srsearch=${Uri.encodeQueryComponent(qq)}&format=json&srlimit=2'), headers: head)
+      .timeout(const Duration(seconds: 12));
+  final j = jsonDecode(utf8.decode(r.bodyBytes));
+  final b = StringBuffer();
+  for (final it in (j['query']['search'] as List)) {
+    final title = '${it['title']}';
+    final sr = await http
+        .get(Uri.parse('https://$lang.wikipedia.org/api/rest_v1/page/summary/${Uri.encodeComponent(title)}'), headers: head)
+        .timeout(const Duration(seconds: 12));
+    if (sr.statusCode == 200) {
+      final sj = jsonDecode(utf8.decode(sr.bodyBytes));
+      b.writeln('• $title: ${sj['extract']}');
+    }
+  }
   return b.toString();
 }
 
@@ -124,6 +166,7 @@ http.Request _req(Prov p, List<Msg> h) {
     if (sysPrompt.isNotEmpty) {
       body['systemInstruction'] = {'parts': [{'text': sysPrompt}]};
     }
+    if (webSearch) body['tools'] = [{'google_search': {}}];
   } else {
     head['Authorization'] = 'Bearer ${p.key}';
     final msgs = [
@@ -824,6 +867,7 @@ class _ChatState extends State<Chat> {
   String _pending = '';
   bool _stopped = false;
   String chatQ = '';
+  bool cWeb = false, cUrl = false, cWiki = false, cTime = false;
   final atts = <Att>[];
   final ctl = TextEditingController();
   final scroll = ScrollController();
@@ -855,6 +899,10 @@ class _ChatState extends State<Chat> {
     applyBrand(pid);
     paletteId.value = pid;
     sysPrompt = sp.getString('sys') ?? '';
+    cWeb = sp.getBool('c_web') ?? false;
+    cUrl = sp.getBool('c_url') ?? false;
+    cWiki = sp.getBool('c_wiki') ?? false;
+    cTime = sp.getBool('c_time') ?? false;
     try {
       final raw = sp.getString('chats');
       if (raw != null) chats.addAll([for (final j in jsonDecode(raw)) ChatRec.fromJson(j)]);
@@ -969,29 +1017,119 @@ class _ChatState extends State<Chat> {
         ]),
       );
 
+  Future<void> saveConn() async {
+    final sp = await SharedPreferences.getInstance();
+    sp.setBool('c_web', cWeb);
+    sp.setBool('c_url', cUrl);
+    sp.setBool('c_wiki', cWiki);
+    sp.setBool('c_time', cTime);
+  }
+
+  Future<String> gatherExtra(String t) async {
+    final b = StringBuffer();
+    if (cTime) b.writeln('Текущие дата и время пользователя: ${DateTime.now()}');
+    if (cUrl) {
+      final urls = RegExp(r'https?://[^\s)]+').allMatches(t).map((m) => m[0]!).take(3).toList();
+      for (final u in urls) {
+        try {
+          b.writeln('Содержимое страницы $u:\n${await fetchPage(u)}\n');
+        } catch (e) {
+          b.writeln('Не удалось открыть $u ($e)');
+        }
+      }
+    }
+    if (cWiki) {
+      try {
+        final w = await wikiSearch(t);
+        if (w.trim().isNotEmpty) b.writeln('Справки из Википедии:\n$w');
+      } catch (_) {}
+    }
+    final r = b.toString().trim();
+    return r.isEmpty ? '' : '[Дополнительный контекст от коннекторов, используй его, если он полезен]\n$r';
+  }
+
+  Widget connStrip() {
+    final cs = Theme.of(context).colorScheme;
+    Widget chip(IconData i, String t, VoidCallback off) => Padding(
+          padding: const EdgeInsets.only(right: 6),
+          child: InputChip(
+            avatar: Icon(i, size: 16, color: cs.primary),
+            label: Text(t, style: const TextStyle(fontSize: 12)),
+            visualDensity: VisualDensity.compact,
+            onDeleted: off,
+          ),
+        );
+    final kids = <Widget>[
+      if (cWeb && cur.gemini) chip(Icons.travel_explore, 'Поиск Google', () { setState(() => cWeb = false); saveConn(); }),
+      if (cUrl) chip(Icons.link_rounded, 'Ссылки', () { setState(() => cUrl = false); saveConn(); }),
+      if (cWiki) chip(Icons.menu_book_outlined, 'Википедия', () { setState(() => cWiki = false); saveConn(); }),
+      if (cTime) chip(Icons.schedule_rounded, 'Время', () { setState(() => cTime = false); saveConn(); }),
+    ];
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 200),
+      child: kids.isEmpty
+          ? const SizedBox(width: double.infinity)
+          : Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 2),
+              child: SingleChildScrollView(scrollDirection: Axis.horizontal, child: Row(children: kids)),
+            ),
+    );
+  }
+
+  // Кнопка «+»: вложения и коннекторы, как в приложении Claude.
   void attachSheet() => showModalBottomSheet(
         context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
         shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
-        builder: (_) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 18, 16, 20),
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-              Text('Прикрепить', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-              const SizedBox(height: 18),
-              Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-                attachBtn(Icons.photo_library_rounded, 'Фото', () => pickPhoto(ImageSource.gallery)),
-                attachBtn(Icons.photo_camera_rounded, 'Камера', () => pickPhoto(ImageSource.camera)),
-                attachBtn(Icons.videocam_rounded, 'Видео', pickVideo),
-                attachBtn(Icons.insert_drive_file_rounded, 'Файл', pickFiles),
+        builder: (_) => StatefulBuilder(builder: (ctx, set) {
+          Widget sw(IconData ic, String t, String sub, bool v, ValueChanged<bool> f, {bool enabled = true}) => SwitchListTile(
+                secondary: Icon(ic),
+                title: Text(t),
+                subtitle: Text(sub, style: const TextStyle(fontSize: 12)),
+                value: v && enabled,
+                onChanged: enabled
+                    ? (x) {
+                        f(x);
+                        set(() {});
+                        setState(() {});
+                        saveConn();
+                      }
+                    : null,
+              );
+          return SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(8, 18, 8, 16),
+              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Padding(
+                  padding: const EdgeInsets.only(left: 12),
+                  child: Text('Прикрепить', style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                ),
+                const SizedBox(height: 16),
+                Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+                  attachBtn(Icons.photo_library_rounded, 'Фото', () => pickPhoto(ImageSource.gallery)),
+                  attachBtn(Icons.photo_camera_rounded, 'Камера', () => pickPhoto(ImageSource.camera)),
+                  attachBtn(Icons.videocam_rounded, 'Видео', pickVideo),
+                  attachBtn(Icons.insert_drive_file_rounded, 'Файл', pickFiles),
+                ]),
+                const SizedBox(height: 12),
+                Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                  const Text('Эта модель принимает: ', style: TextStyle(fontSize: 12)),
+                  modIcons(ctx, cur.mods, size: 17),
+                ]),
+                const Divider(height: 28),
+                Padding(
+                  padding: const EdgeInsets.only(left: 12, bottom: 4),
+                  child: Text('Коннекторы', style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                ),
+                sw(Icons.travel_explore, 'Поиск Google', cur.gemini ? 'Gemini ищет свежие данные в интернете' : 'Работает только с Gemini', cWeb, (x) => cWeb = x, enabled: cur.gemini),
+                sw(Icons.link_rounded, 'Чтение ссылок', 'Откроет ссылки из сообщения и добавит текст страницы', cUrl, (x) => cUrl = x),
+                sw(Icons.menu_book_outlined, 'Википедия', 'Добавит краткие справки по теме вопроса', cWiki, (x) => cWiki = x),
+                sw(Icons.schedule_rounded, 'Дата и время', 'ИИ будет знать, какое сейчас время', cTime, (x) => cTime = x),
               ]),
-              const SizedBox(height: 18),
-              Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                const Text('Эта модель принимает: ', style: TextStyle(fontSize: 12)),
-                modIcons(context, cur.mods, size: 17),
-              ]),
-            ]),
-          ),
-        ),
+            ),
+          );
+        }),
       );
 
   Future<void> send() async {
@@ -1009,10 +1147,15 @@ class _ChatState extends State<Chat> {
     if (t.isEmpty) t = 'Опиши вложение.';
     HapticFeedback.lightImpact();
     ctl.clear();
+    final um = Msg('user', t, List.of(atts));
     setState(() {
-      hist.add(Msg('user', t, List.of(atts)));
+      hist.add(um);
       atts.clear();
     });
+    if (cUrl || cWiki || cTime) {
+      setState(() => busy = true);
+      um.extra = await gatherExtra(t);
+    }
     await _run();
   }
 
@@ -1034,6 +1177,7 @@ class _ChatState extends State<Chat> {
   // Печать с ограничением скорости: и быстрые модели не вешают чат.
   Future<void> _run() async {
     final myId = chatId;
+    webSearch = cWeb && cur.gemini;
     final reply = Msg('assistant', '')..live = true;
     setState(() {
       hist.add(reply);
@@ -1282,70 +1426,220 @@ class _ChatState extends State<Chat> {
     }
   }
 
+  Widget _sec(BuildContext c, String t, List<Widget> kids) {
+    final cs = Theme.of(c).colorScheme;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(8, 20, 8, 8),
+        child: Text(t.toUpperCase(), style: TextStyle(fontSize: 12, letterSpacing: 1.2, fontWeight: FontWeight.w700, color: cs.primary)),
+      ),
+      Card(
+        elevation: 0,
+        margin: EdgeInsets.zero,
+        clipBehavior: Clip.antiAlias,
+        color: cs.surfaceContainerHighest.withAlpha(110),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        child: Column(children: kids),
+      ),
+    ]);
+  }
+
+  Future<void> clearAll() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('Удалить все чаты?'),
+        content: const Text('Это действие нельзя отменить.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('Удалить')),
+        ],
+      ),
+    );
+    if (ok == true) {
+      setState(() {
+        chats.clear();
+        hist.clear();
+        chatId = DateTime.now().microsecondsSinceEpoch.toString();
+      });
+      persist();
+      snack('Все чаты удалены');
+    }
+  }
+
+  // Все настройки в одном месте (шестерёнка).
+  Future<void> openSettings() async {
+    await Navigator.push(
+      context,
+      fade(StatefulBuilder(builder: (ctx, set) {
+        return Scaffold(
+          appBar: AppBar(title: const Text('Настройки', style: TextStyle(fontWeight: FontWeight.w700))),
+          body: ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 32), children: [
+            _sec(ctx, 'Оформление', [
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: ValueListenableBuilder<ThemeMode>(
+                  valueListenable: themeMode,
+                  builder: (_, m, __) => SizedBox(
+                    width: double.infinity,
+                    child: SegmentedButton<ThemeMode>(
+                      showSelectedIcon: false,
+                      segments: const [
+                        ButtonSegment(value: ThemeMode.system, label: Text('Авто')),
+                        ButtonSegment(value: ThemeMode.light, label: Text('Светлая')),
+                        ButtonSegment(value: ThemeMode.dark, label: Text('Тёмная')),
+                      ],
+                      selected: {m},
+                      onSelectionChanged: (v) => setTheme(v.first),
+                    ),
+                  ),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.palette_outlined),
+                title: const Text('Тема оформления'),
+                subtitle: Text(palOf(paletteId.value)?.name ?? 'Aurora', style: const TextStyle(fontSize: 12)),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: pickPalette,
+              ),
+            ]),
+            _sec(ctx, 'Искусственный интеллект', [
+              ListTile(
+                leading: const Icon(Icons.tune),
+                title: const Text('Сервис и модель'),
+                subtitle: Text('${cur.name} · ${cur.model}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () async {
+                  await pickModel();
+                  set(() {});
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.key_rounded),
+                title: const Text('Ключи API'),
+                subtitle: Text('${provs.where((x) => x.key.isNotEmpty).length} из ${provs.length} добавлено', style: const TextStyle(fontSize: 12)),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () async {
+                  await settings();
+                  set(() {});
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.psychology_alt_outlined),
+                title: const Text('Инструкция для ИИ'),
+                subtitle: Text(sysPrompt.isEmpty ? 'не задана' : sysPrompt, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () async {
+                  await editSys();
+                  set(() {});
+                },
+              ),
+            ]),
+            _sec(ctx, 'Чаты', [
+              ListTile(
+                leading: const Icon(Icons.copy_all_rounded),
+                title: const Text('Скопировать текущий чат'),
+                enabled: hist.isNotEmpty,
+                onTap: copyChat,
+              ),
+              ListTile(
+                leading: Icon(Icons.delete_sweep_outlined, color: cs0(ctx).error),
+                title: Text('Удалить все чаты', style: TextStyle(color: cs0(ctx).error)),
+                subtitle: Text('Сохранено: ${chats.length}', style: const TextStyle(fontSize: 12)),
+                onTap: () async {
+                  await clearAll();
+                  set(() {});
+                },
+              ),
+            ]),
+            _sec(ctx, 'О приложении', [
+              const ListTile(
+                leading: Icon(Icons.auto_awesome),
+                title: Text('Free AI'),
+                subtitle: Text('Бесплатные ИИ в одном приложении', style: TextStyle(fontSize: 12)),
+              ),
+            ]),
+          ]),
+        );
+      })),
+    );
+    setState(() {});
+  }
+
+  ColorScheme cs0(BuildContext c) => Theme.of(c).colorScheme;
+
   Future<void> settings() async {
     await Navigator.push(context, fade(const Settings()));
     setState(() {});
   }
 
+  void titleMenu() => showModalBottomSheet(
+        context: context,
+        shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+        builder: (ctx) => SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const SizedBox(height: 10),
+            for (final p in provs)
+              ListTile(
+                leading: CircleAvatar(radius: 7, backgroundColor: pc(p)),
+                title: Text(p.name),
+                subtitle: Text(p.model, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11)),
+                trailing: p.id == cur.id
+                    ? Icon(Icons.check, color: Theme.of(ctx).colorScheme.primary)
+                    : (p.key.isEmpty ? const Icon(Icons.vpn_key_outlined, size: 16) : null),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  setState(() => cur = p);
+                  (await SharedPreferences.getInstance()).setString('cur', p.id);
+                },
+              ),
+            const Divider(height: 8),
+            ListTile(
+              leading: const Icon(Icons.tune),
+              title: const Text('Выбрать модель…'),
+              subtitle: Text('${cur.name} · ${cur.model}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11)),
+              onTap: () {
+                Navigator.pop(ctx);
+                pickModel();
+              },
+            ),
+            const SizedBox(height: 8),
+          ]),
+        ),
+      );
+
+  // Шапка как в приложении Claude: меню слева, название по центру, новый чат справа.
   Widget header(BuildContext c) {
     final cs = Theme.of(c).colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
-      child: Column(children: [
-        Row(children: [
-          IconButton(icon: const Icon(Icons.menu_rounded), tooltip: 'Меню', onPressed: () => sk.currentState?.openDrawer()),
-          PopupMenuButton<Prov>(
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-            onSelected: (p) async {
-              setState(() => cur = p);
-              (await SharedPreferences.getInstance()).setString('cur', p.id);
-            },
-            itemBuilder: (_) => provs
-                .map((p) => PopupMenuItem(
-                      value: p,
-                      child: Row(children: [
-                        CircleAvatar(radius: 6, backgroundColor: pc(p)),
-                        const SizedBox(width: 10),
-                        Text(p.name),
-                        if (p.key.isNotEmpty) const Padding(padding: EdgeInsets.only(left: 8), child: Icon(Icons.vpn_key, size: 14)),
-                      ]),
-                    ))
-                .toList(),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 300),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(color: pc(cur).withAlpha(35), borderRadius: BorderRadius.circular(22), border: Border.all(color: pc(cur).withAlpha(130))),
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                CircleAvatar(radius: 6, backgroundColor: pc(cur)),
-                const SizedBox(width: 8),
-                Text(cur.name, style: const TextStyle(fontWeight: FontWeight.w700)),
-                const Icon(Icons.expand_more),
-              ]),
-            ),
-          ),
-          const Spacer(),
-          if (hist.isNotEmpty && !busy) IconButton(icon: const Icon(Icons.copy_all_rounded), tooltip: 'Скопировать весь чат', onPressed: copyChat),
-          IconButton(icon: const Icon(Icons.add_comment_outlined), tooltip: 'Новый чат', onPressed: newChat),
-        ]),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: Padding(
-            padding: const EdgeInsets.only(left: 12),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: MediaQuery.of(c).size.width - 40),
-              child: ActionChip(
-                avatar: Icon(Icons.tune, size: 18, color: cs.primary),
-                label: Row(mainAxisSize: MainAxisSize.min, children: [
-                  Flexible(child: Text(cur.model, overflow: TextOverflow.ellipsis)),
-                  const SizedBox(width: 10),
-                  modIcons(c, cur.mods, size: 15),
+      padding: const EdgeInsets.fromLTRB(4, 6, 4, 2),
+      child: Row(children: [
+        IconButton(icon: const Icon(Icons.menu_rounded), tooltip: 'Меню', onPressed: () => sk.currentState?.openDrawer()),
+        Expanded(
+          child: Center(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: titleMenu,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Row(mainAxisSize: MainAxisSize.min, children: [
+                    Flexible(child: Text(cur.model, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16))),
+                    const Icon(Icons.expand_more, size: 20),
+                  ]),
+                  Row(mainAxisSize: MainAxisSize.min, children: [
+                    CircleAvatar(radius: 3.5, backgroundColor: pc(cur)),
+                    const SizedBox(width: 5),
+                    Text(cur.name, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+                    const SizedBox(width: 8),
+                    modIcons(c, cur.mods, size: 12),
+                  ]),
                 ]),
-                onPressed: pickModel,
-                shape: StadiumBorder(side: BorderSide(color: cs.outlineVariant)),
               ),
             ),
           ),
         ),
+        IconButton(icon: const Icon(Icons.edit_square), tooltip: 'Новый чат', onPressed: newChat),
       ]),
     );
   }
@@ -1423,48 +1717,12 @@ class _ChatState extends State<Chat> {
                   ),
           ),
           const Divider(height: 1),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: Align(alignment: Alignment.centerLeft, child: Text('НАСТРОЙКИ', style: TextStyle(fontSize: 12, letterSpacing: 1.2, color: cs.onSurfaceVariant))),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            child: ValueListenableBuilder<ThemeMode>(
-              valueListenable: themeMode,
-              builder: (_, m, __) => SegmentedButton<ThemeMode>(
-                showSelectedIcon: false,
-                style: const ButtonStyle(visualDensity: VisualDensity.compact),
-                segments: const [
-                  ButtonSegment(value: ThemeMode.system, label: Text('Авто', style: TextStyle(fontSize: 12))),
-                  ButtonSegment(value: ThemeMode.light, label: Text('Светлая', style: TextStyle(fontSize: 12))),
-                  ButtonSegment(value: ThemeMode.dark, label: Text('Тёмная', style: TextStyle(fontSize: 12))),
-                ],
-                selected: {m},
-                onSelectionChanged: (v) => setTheme(v.first),
-              ),
-            ),
-          ),
           ListTile(
-            leading: const Icon(Icons.palette_outlined),
-            title: const Text('Тема оформления'),
-            subtitle: Text(palOf(paletteId.value)?.name ?? 'Aurora (авто, светлая, тёмная)', style: const TextStyle(fontSize: 11)),
-            onTap: pickPalette,
-          ),
-          ListTile(
-            leading: const Icon(Icons.psychology_alt_outlined),
-            title: const Text('Инструкция для ИИ'),
-            subtitle: Text(sysPrompt.isEmpty ? 'не задана' : (sysPrompt.length > 28 ? '${sysPrompt.substring(0, 28)}…' : sysPrompt), maxLines: 1, style: const TextStyle(fontSize: 11)),
+            leading: const Icon(Icons.settings_outlined),
+            title: const Text('Настройки'),
             onTap: () {
               Navigator.pop(c);
-              editSys();
-            },
-          ),
-          ListTile(
-            leading: const Icon(Icons.key_rounded),
-            title: const Text('Ключи API'),
-            onTap: () {
-              Navigator.pop(c);
-              settings();
+              openSettings();
             },
           ),
           const SizedBox(height: 6),
@@ -1605,6 +1863,7 @@ class _ChatState extends State<Chat> {
     final on = has || busy;
     return Column(mainAxisSize: MainAxisSize.min, children: [
       attStrip(),
+      connStrip(),
       Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
         child: Container(
