@@ -22,6 +22,7 @@ class Prov {
   final bool gemini;
   String model, key = '';
   Set<String> mods = {'text'};
+  bool custom = false;
   Prov(this.id, this.name, this.url, this.model, this.keyUrl, {this.gemini = false});
 }
 
@@ -369,6 +370,39 @@ Pal? palOf(String id) {
   return null;
 }
 
+String normUrl(String u) {
+  u = u.trim();
+  if (!u.startsWith('http')) u = 'https://$u';
+  while (u.endsWith('/')) {
+    u = u.substring(0, u.length - 1);
+  }
+  if (u.endsWith('/chat/completions')) return u;
+  if (u.endsWith('/models')) u = u.substring(0, u.length - 7);
+  return '$u/chat/completions';
+}
+
+// Название сервиса по адресу: без «api», без окончания «app», подчёркивания вместо пробелов.
+String nameFromUrl(String u) {
+  final host = (Uri.tryParse(u)?.host ?? u).toLowerCase();
+  if (RegExp(r'^[\d.]+$').hasMatch(host) || host == 'localhost') return 'Локальный ИИ';
+  final parts = host.split('.').where((x) => x.isNotEmpty).toList();
+  if (parts.length > 1) parts.removeLast();
+  if (parts.length > 1 && const {'co', 'com', 'org', 'net'}.contains(parts.last)) parts.removeLast();
+  const pre = {'www', 'api', 'chat', 'llm', 'gateway', 'inference'};
+  while (parts.length > 1 && pre.contains(parts.first)) {
+    parts.removeAt(0);
+  }
+  var n = parts.isEmpty ? '' : parts.last;
+  n = n.replaceAll('_', ' ').replaceAll('-', ' ').replaceFirst(RegExp(r'\s*app$'), '').trim();
+  n = n.split(' ').where((w) => w.isNotEmpty).map((w) => w[0].toUpperCase() + w.substring(1)).join(' ');
+  return n.isEmpty ? 'Свой API' : n;
+}
+
+Future<void> saveCustom() async {
+  final sp = await SharedPreferences.getInstance();
+  sp.setString('custom', jsonEncode([for (final p in provs.where((x) => x.custom)) {'id': p.id, 'name': p.name, 'url': p.url}]));
+}
+
 final paletteId = ValueNotifier<String>('aurora');
 final fontScale = ValueNotifier<double>(1.0);
 
@@ -387,7 +421,7 @@ Color pc(Prov p) => const {
       'openrouter': Color(0xFF6467F2),
       'cerebras': Color(0xFF0E7C86),
     }[p.id] ??
-    Colors.deepPurple;
+    Colors.primaries[p.id.hashCode.abs() % Colors.primaries.length];
 
 Widget pop(Widget child, {int ms = 280}) => TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
@@ -469,7 +503,7 @@ List<Widget> para(String t, TextStyle st, {bool math = true}) {
     if (spans.isEmpty) return;
     final hasW = spans.any((x) => x is WidgetSpan);
     final ts = TextSpan(children: spans, style: st);
-    out.add(hasW ? Text.rich(ts) : SelectableText.rich(ts));
+    out.add(hasW ? Text.rich(ts) : SelectableText.rich(ts, scrollPhysics: const NeverScrollableScrollPhysics()));
     spans = <InlineSpan>[];
   }
 
@@ -517,7 +551,7 @@ Widget md(String t, Color col, {bool live = false}) {
         margin: const EdgeInsets.symmetric(vertical: 6),
         padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(color: Colors.black.withAlpha(60), borderRadius: BorderRadius.circular(12)),
-        child: SelectableText(code.trimRight(), style: TextStyle(fontFamily: 'monospace', fontSize: 13, color: col)),
+        child: SelectableText(code.trimRight(), scrollPhysics: const NeverScrollableScrollPhysics(), style: TextStyle(fontFamily: 'monospace', fontSize: 13, color: col)),
       ));
     } else {
       final segs = live ? [parts[i]] : parts[i].split(r'$$');
@@ -886,6 +920,16 @@ class _ChatState extends State<Chat> {
 
   Future<void> load() async {
     final sp = await SharedPreferences.getInstance();
+    try {
+      final raw0 = sp.getString('custom');
+      if (raw0 != null) {
+        for (final j in jsonDecode(raw0)) {
+          if (!provs.any((p) => p.id == j['id'])) {
+            provs.add(Prov(j['id'], j['name'], j['url'], '', '${j['url']}'.replaceFirst('/chat/completions', ''))..custom = true);
+          }
+        }
+      }
+    } catch (_) {}
     for (final p in provs) {
       p.key = sp.getString('k_${p.id}') ?? '';
       p.model = sp.getString('m_${p.id}') ?? p.model;
@@ -1570,6 +1614,7 @@ class _ChatState extends State<Chat> {
 
   Future<void> settings() async {
     await Navigator.push(context, fade(const Settings()));
+    if (!provs.contains(cur)) cur = provs.first;
     setState(() {});
   }
 
@@ -1933,8 +1978,81 @@ class _ChatState extends State<Chat> {
   }
 }
 
-class Settings extends StatelessWidget {
+class Settings extends StatefulWidget {
   const Settings({super.key});
+  @override
+  State<Settings> createState() => _SettingsState();
+}
+
+class _SettingsState extends State<Settings> {
+  bool adding = false;
+
+  void snack(String t) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+
+  Future<void> addApi() async {
+    final uc = TextEditingController(), kc = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('Свой API'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: uc,
+              autofocus: true,
+              keyboardType: TextInputType.url,
+              decoration: const InputDecoration(labelText: 'Ссылка на API', hintText: 'https://api.example.com/v1', border: OutlineInputBorder()),
+            ),
+            const SizedBox(height: 12),
+            TextField(controller: kc, obscureText: true, decoration: const InputDecoration(labelText: 'API-ключ', border: OutlineInputBorder())),
+            const SizedBox(height: 10),
+            const Text('Название и список моделей подтянутся сами. Нужен формат OpenAI (как у большинства сервисов).', style: TextStyle(fontSize: 12)),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('Добавить')),
+        ],
+      ),
+    );
+    if (ok != true || uc.text.trim().isEmpty) return;
+    setState(() => adding = true);
+    final url = normUrl(uc.text);
+    final p = Prov('x${DateTime.now().millisecondsSinceEpoch}', nameFromUrl(url), url, '', url.replaceFirst('/chat/completions', ''))
+      ..custom = true
+      ..key = kc.text.trim();
+    String? err;
+    try {
+      final l = await listModels(p);
+      if (l.isEmpty) {
+        err = 'список моделей пуст';
+      } else {
+        p.model = l.first.id;
+        p.mods = l.first.mod;
+      }
+    } catch (e) {
+      err = '$e';
+    }
+    provs.add(p);
+    final sp = await SharedPreferences.getInstance();
+    sp.setString('k_${p.id}', p.key);
+    sp.setString('m_${p.id}', p.model);
+    sp.setStringList('mm_${p.id}', p.mods.toList());
+    await saveCustom();
+    if (!mounted) return;
+    setState(() => adding = false);
+    snack(err == null ? 'Добавлено: ${p.name} · ${p.model}' : 'Добавлено, но модели не загрузились ($err). Выберите модель вручную.');
+  }
+
+  Future<void> removeApi(Prov p) async {
+    provs.remove(p);
+    final sp = await SharedPreferences.getInstance();
+    sp.remove('k_${p.id}');
+    sp.remove('m_${p.id}');
+    sp.remove('mm_${p.id}');
+    await saveCustom();
+    if (mounted) setState(() {});
+  }
 
   Widget card(BuildContext c, Prov p) => Card(
         elevation: 0,
@@ -1947,10 +2065,11 @@ class Settings extends StatelessWidget {
             Row(children: [
               CircleAvatar(radius: 8, backgroundColor: pc(p)),
               const SizedBox(width: 10),
-              Text(p.name, style: Theme.of(c).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+              Expanded(child: Text(p.name, style: Theme.of(c).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700))),
+              if (p.custom) IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Удалить', onPressed: () => removeApi(p)),
             ]),
             const SizedBox(height: 6),
-            SelectableText('Бесплатный ключ: ${p.keyUrl}', style: Theme.of(c).textTheme.bodySmall),
+            SelectableText(p.custom ? 'Адрес: ${p.keyUrl}' : 'Бесплатный ключ: ${p.keyUrl}', scrollPhysics: const NeverScrollableScrollPhysics(), style: Theme.of(c).textTheme.bodySmall),
             const SizedBox(height: 12),
             TextFormField(
               initialValue: p.key,
@@ -1972,9 +2091,18 @@ class Settings extends StatelessWidget {
 
   @override
   Widget build(BuildContext c) => Scaffold(
-        appBar: AppBar(title: const Text('Ключи API', style: TextStyle(fontWeight: FontWeight.w700))),
+        appBar: AppBar(
+          title: const Text('Ключи API', style: TextStyle(fontWeight: FontWeight.w700)),
+          bottom: adding ? const PreferredSize(preferredSize: Size.fromHeight(3), child: LinearProgressIndicator()) : null,
+        ),
         body: ListView(padding: const EdgeInsets.all(16), children: [
           for (var i = 0; i < provs.length; i++) pop(card(c, provs[i]), ms: 300 + i * 90),
+          FilledButton.tonalIcon(
+            onPressed: adding ? null : addApi,
+            icon: const Icon(Icons.add_link_rounded),
+            label: const Text('Добавить свой API'),
+          ),
+          const SizedBox(height: 24),
         ]),
       );
 }
