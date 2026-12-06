@@ -341,29 +341,54 @@ LinearGradient brand = const LinearGradient(
     colors: [Color(0xFF7C5CFF), Color(0xFFFF6FB1)], begin: Alignment.topLeft, end: Alignment.bottomRight);
 Color onBrand = Colors.white;
 
-class Pal {
-  final String id, name;
-  final bool dark;
+class PV {
   final Color bg, card, card2, fg, a, b;
-  const Pal(this.id, this.name, this.dark, this.bg, this.card, this.card2, this.fg, this.a, this.b);
+  const PV(this.bg, this.card, this.card2, this.fg, this.a, this.b);
 }
 
-// Темы в стиле OpenCode и популярных редакторов.
+class Pal {
+  final String id, name;
+  final PV d, l;
+  const Pal(this.id, this.name, this.d, this.l);
+  PV v(bool dark) => dark ? d : l;
+}
+
+// У каждой темы две версии: тёмная и светлая (выбираются кнопками Авто / Светлая / Тёмная).
 const pals = <Pal>[
-  Pal('amoled', 'AMOLED', true, Color(0xFF000000), Color(0xFF0E0E10), Color(0xFF1A1A1E), Color(0xFFEDEDED), Color(0xFF8B7CFF), Color(0xFFFF6FB1)),
-  Pal('tokyo', 'Tokyo Night', true, Color(0xFF1A1B26), Color(0xFF24283B), Color(0xFF2F334D), Color(0xFFC0CAF5), Color(0xFF7AA2F7), Color(0xFFBB9AF7)),
-  Pal('catppuccin', 'Catppuccin Mocha', true, Color(0xFF1E1E2E), Color(0xFF313244), Color(0xFF45475A), Color(0xFFCDD6F4), Color(0xFFCBA6F7), Color(0xFFF38BA8)),
-  Pal('latte', 'Catppuccin Latte', false, Color(0xFFEFF1F5), Color(0xFFE6E9EF), Color(0xFFDCE0E8), Color(0xFF4C4F69), Color(0xFF8839EF), Color(0xFFEA76CB)),
-  Pal('gruvbox', 'Gruvbox', true, Color(0xFF282828), Color(0xFF3C3836), Color(0xFF504945), Color(0xFFEBDBB2), Color(0xFFD65D0E), Color(0xFFD79921)),
-  Pal('nord', 'Nord', true, Color(0xFF2E3440), Color(0xFF3B4252), Color(0xFF434C5E), Color(0xFFECEFF4), Color(0xFF5E81AC), Color(0xFF88C0D0)),
-  Pal('dracula', 'Dracula', true, Color(0xFF282A36), Color(0xFF343746), Color(0xFF44475A), Color(0xFFF8F8F2), Color(0xFF9D6FF0), Color(0xFFFF79C6)),
-  Pal('onedark', 'One Dark', true, Color(0xFF282C34), Color(0xFF323842), Color(0xFF3E4451), Color(0xFFABB2BF), Color(0xFF4D8FD6), Color(0xFFC678DD)),
-  Pal('rosepine', 'Rosé Pine', true, Color(0xFF191724), Color(0xFF1F1D2E), Color(0xFF26233A), Color(0xFFE0DEF4), Color(0xFF9F7BD6), Color(0xFFD7827E)),
-  Pal('solar', 'Solarized Light', false, Color(0xFFFDF6E3), Color(0xFFEEE8D5), Color(0xFFE4DDC8), Color(0xFF586E75), Color(0xFF268BD2), Color(0xFF2AA198)),
-  Pal('matrix', 'Matrix', true, Color(0xFF000000), Color(0xFF07110A), Color(0xFF0D1F12), Color(0xFFB7F7C6), Color(0xFF00A844), Color(0xFF00E676)),
+  Pal('amoled', 'AMOLED',
+      PV(Color(0xFF000000), Color(0xFF0E0E10), Color(0xFF1A1A1E), Color(0xFFEDEDED), Color(0xFF8B7CFF), Color(0xFFFF6FB1)),
+      PV(Color(0xFFFFFFFF), Color(0xFFF4F4F6), Color(0xFFE9E9EE), Color(0xFF111111), Color(0xFF6C5CE7), Color(0xFFE8478F))),
+  Pal('tokyo', 'Tokyo Night',
+      PV(Color(0xFF1A1B26), Color(0xFF24283B), Color(0xFF2F334D), Color(0xFFC0CAF5), Color(0xFF7AA2F7), Color(0xFFBB9AF7)),
+      PV(Color(0xFFE1E2E7), Color(0xFFD5D6DB), Color(0xFFC4C8DA), Color(0xFF343B58), Color(0xFF2E7DE9), Color(0xFF9854F1))),
+  Pal('catppuccin', 'Catppuccin',
+      PV(Color(0xFF1E1E2E), Color(0xFF313244), Color(0xFF45475A), Color(0xFFCDD6F4), Color(0xFFCBA6F7), Color(0xFFF38BA8)),
+      PV(Color(0xFFEFF1F5), Color(0xFFE6E9EF), Color(0xFFDCE0E8), Color(0xFF4C4F69), Color(0xFF8839EF), Color(0xFFEA76CB))),
+  Pal('gruvbox', 'Gruvbox',
+      PV(Color(0xFF282828), Color(0xFF3C3836), Color(0xFF504945), Color(0xFFEBDBB2), Color(0xFFD65D0E), Color(0xFFD79921)),
+      PV(Color(0xFFFBF1C7), Color(0xFFEBDBB2), Color(0xFFD5C4A1), Color(0xFF3C3836), Color(0xFFAF3A03), Color(0xFFB57614))),
+  Pal('nord', 'Nord',
+      PV(Color(0xFF2E3440), Color(0xFF3B4252), Color(0xFF434C5E), Color(0xFFECEFF4), Color(0xFF5E81AC), Color(0xFF88C0D0)),
+      PV(Color(0xFFECEFF4), Color(0xFFE5E9F0), Color(0xFFD8DEE9), Color(0xFF2E3440), Color(0xFF5E81AC), Color(0xFF81A1C1))),
+  Pal('dracula', 'Dracula',
+      PV(Color(0xFF282A36), Color(0xFF343746), Color(0xFF44475A), Color(0xFFF8F8F2), Color(0xFF9D6FF0), Color(0xFFFF79C6)),
+      PV(Color(0xFFFFFBEB), Color(0xFFF5EFD9), Color(0xFFECE6CF), Color(0xFF1F1F1F), Color(0xFF644AC9), Color(0xFFA3144D))),
+  Pal('onedark', 'One Dark',
+      PV(Color(0xFF282C34), Color(0xFF323842), Color(0xFF3E4451), Color(0xFFABB2BF), Color(0xFF4D8FD6), Color(0xFFC678DD)),
+      PV(Color(0xFFFAFAFA), Color(0xFFF0F0F1), Color(0xFFE5E5E6), Color(0xFF383A42), Color(0xFF4078F2), Color(0xFFA626A4))),
+  Pal('rosepine', 'Rosé Pine',
+      PV(Color(0xFF191724), Color(0xFF1F1D2E), Color(0xFF26233A), Color(0xFFE0DEF4), Color(0xFF9F7BD6), Color(0xFFD7827E)),
+      PV(Color(0xFFFAF4ED), Color(0xFFFFFAF3), Color(0xFFF2E9E1), Color(0xFF575279), Color(0xFF907AA9), Color(0xFFD7827E))),
+  Pal('solar', 'Solarized',
+      PV(Color(0xFF002B36), Color(0xFF073642), Color(0xFF0F4552), Color(0xFF93A1A1), Color(0xFF268BD2), Color(0xFF2AA198)),
+      PV(Color(0xFFFDF6E3), Color(0xFFEEE8D5), Color(0xFFE4DDC8), Color(0xFF586E75), Color(0xFF268BD2), Color(0xFF2AA198))),
+  Pal('matrix', 'Matrix',
+      PV(Color(0xFF000000), Color(0xFF07110A), Color(0xFF0D1F12), Color(0xFFB7F7C6), Color(0xFF00A844), Color(0xFF00E676)),
+      PV(Color(0xFFF1FFF4), Color(0xFFE1F7E7), Color(0xFFCFEFD8), Color(0xFF0B3D1E), Color(0xFF00873A), Color(0xFF00B35A))),
 ];
 
 Pal? palOf(String id) {
+  if (id == 'latte') id = 'catppuccin';
   for (final p in pals) {
     if (p.id == id) return p;
   }
@@ -406,10 +431,14 @@ Future<void> saveCustom() async {
 final paletteId = ValueNotifier<String>('aurora');
 final fontScale = ValueNotifier<double>(1.0);
 
-void applyBrand(String id) {
-  final p = palOf(id);
-  final a = p?.a ?? const Color(0xFF7C5CFF);
-  final b = p?.b ?? const Color(0xFFFF6FB1);
+bool effDark() =>
+    themeMode.value == ThemeMode.dark ||
+    (themeMode.value == ThemeMode.system && WidgetsBinding.instance.platformDispatcher.platformBrightness == Brightness.dark);
+
+void applyBrand(String id, [bool? dark]) {
+  final v = palOf(id)?.v(dark ?? effDark());
+  final a = v?.a ?? const Color(0xFF7C5CFF);
+  final b = v?.b ?? const Color(0xFFFF6FB1);
   brand = LinearGradient(colors: [a, b], begin: Alignment.topLeft, end: Alignment.bottomRight);
   onBrand = Color.lerp(a, b, .5)!.computeLuminance() > .5 ? const Color(0xFF111111) : Colors.white;
 }
@@ -788,46 +817,70 @@ class _SmoothScroll extends MaterialScrollBehavior {
   ScrollPhysics getScrollPhysics(BuildContext context) => const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
 }
 
-ThemeData _palTheme(Pal p) {
-  final cs = ColorScheme.fromSeed(seedColor: p.a, brightness: p.dark ? Brightness.dark : Brightness.light).copyWith(
-    primary: p.a,
-    onPrimary: Color.lerp(p.a, p.b, .5)!.computeLuminance() > .5 ? const Color(0xFF111111) : Colors.white,
-    secondary: p.b,
-    surface: p.bg,
-    onSurface: p.fg,
-    onSurfaceVariant: p.fg.withAlpha(170),
-    surfaceContainerLowest: p.bg,
-    surfaceContainerLow: p.card,
-    surfaceContainer: p.card,
-    surfaceContainerHigh: p.card2,
-    surfaceContainerHighest: p.card2,
-    primaryContainer: Color.lerp(p.card2, p.a, .35)!,
-    onPrimaryContainer: p.fg,
-    outline: p.fg.withAlpha(110),
-    outlineVariant: p.fg.withAlpha(50),
+ThemeData _palTheme(Pal p, bool dark) {
+  final v = p.v(dark);
+  final cs = ColorScheme.fromSeed(seedColor: v.a, brightness: dark ? Brightness.dark : Brightness.light).copyWith(
+    primary: v.a,
+    onPrimary: Color.lerp(v.a, v.b, .5)!.computeLuminance() > .5 ? const Color(0xFF111111) : Colors.white,
+    secondary: v.b,
+    surface: v.bg,
+    onSurface: v.fg,
+    onSurfaceVariant: v.fg.withAlpha(170),
+    surfaceContainerLowest: v.bg,
+    surfaceContainerLow: v.card,
+    surfaceContainer: v.card,
+    surfaceContainerHigh: v.card2,
+    surfaceContainerHighest: v.card2,
+    primaryContainer: Color.lerp(v.card2, v.a, .35)!,
+    onPrimaryContainer: v.fg,
+    outline: v.fg.withAlpha(110),
+    outlineVariant: v.fg.withAlpha(50),
   );
   return ThemeData(
     useMaterial3: true,
     colorScheme: cs,
-    scaffoldBackgroundColor: p.bg,
+    scaffoldBackgroundColor: v.bg,
     snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
   );
 }
 
-class App extends StatelessWidget {
+class App extends StatefulWidget {
   const App({super.key});
+  @override
+  State<App> createState() => _AppState();
+}
+
+class _AppState extends State<App> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangePlatformBrightness() {
+    if (mounted) setState(() {});
+  }
+
   @override
   Widget build(BuildContext c) => ListenableBuilder(
         listenable: Listenable.merge([themeMode, paletteId, fontScale]),
         builder: (_, __) {
           final p = palOf(paletteId.value);
+          applyBrand(paletteId.value);
           return MaterialApp(
             title: 'Free AI',
             debugShowCheckedModeBanner: false,
             scrollBehavior: const _SmoothScroll(),
-            theme: p != null ? _palTheme(p) : _theme(Brightness.light),
-            darkTheme: p != null ? _palTheme(p) : _theme(Brightness.dark),
-            themeMode: p != null ? (p.dark ? ThemeMode.dark : ThemeMode.light) : themeMode.value,
+            theme: p != null ? _palTheme(p, false) : _theme(Brightness.light),
+            darkTheme: p != null ? _palTheme(p, true) : _theme(Brightness.dark),
+            themeMode: themeMode.value,
             builder: (ctx, child) => MediaQuery(
               data: MediaQuery.of(ctx).copyWith(textScaler: TextScaler.linear(fontScale.value)),
               child: child!,
@@ -1179,7 +1232,7 @@ class _ChatState extends State<Chat> {
   Future<void> send() async {
     var t = ctl.text.trim();
     if ((t.isEmpty && atts.isEmpty) || busy) return;
-    if (cur.key.isEmpty) {
+    if (cur.key.isEmpty && !cur.custom) {
       await settings();
       if (cur.key.isEmpty) return;
     }
@@ -1309,9 +1362,17 @@ class _ChatState extends State<Chat> {
     (await SharedPreferences.getInstance()).setString('pal', id);
   }
 
-  Widget swatch(String id, String name, Color bg, Color a, Color b, Color fg) {
+  Widget swatch(String id, String name, PV d, PV l) {
     final sel = paletteId.value == id;
-    Widget dot(Color k) => Container(width: 16, height: 16, margin: const EdgeInsets.only(right: 5), decoration: BoxDecoration(color: k, shape: BoxShape.circle));
+    final cs = Theme.of(context).colorScheme;
+    Widget half(PV v) => Container(
+          height: 38,
+          color: v.bg,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: Row(children: [
+            for (final k in [v.a, v.b, v.fg]) Container(width: 14, height: 14, margin: const EdgeInsets.only(right: 5), decoration: BoxDecoration(color: k, shape: BoxShape.circle)),
+          ]),
+        );
     return GestureDetector(
       onTap: () {
         Navigator.pop(context);
@@ -1319,16 +1380,20 @@ class _ChatState extends State<Chat> {
       },
       child: Container(
         width: 104,
-        padding: const EdgeInsets.all(10),
+        clipBehavior: Clip.antiAlias,
         decoration: BoxDecoration(
-          color: bg,
           borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: sel ? a : fg.withAlpha(60), width: sel ? 2.5 : 1),
+          border: Border.all(color: sel ? cs.primary : cs.outlineVariant, width: sel ? 2.5 : 1),
         ),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [dot(a), dot(b), dot(fg)]),
-          const SizedBox(height: 10),
-          Text(name, maxLines: 2, style: TextStyle(color: fg, fontSize: 12, fontWeight: FontWeight.w600)),
+        child: Column(children: [
+          half(d),
+          half(l),
+          Container(
+            width: double.infinity,
+            color: cs.surfaceContainerHighest,
+            padding: const EdgeInsets.all(8),
+            child: Text(name, maxLines: 2, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+          ),
         ]),
       ),
     );
@@ -1344,10 +1409,12 @@ class _ChatState extends State<Chat> {
             padding: const EdgeInsets.all(18),
             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text('Тема оформления', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 4),
+              Text('У каждой темы две версии: тёмная и светлая. Переключаются кнопками «Авто / Светлая / Тёмная» в настройках.', style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
               const SizedBox(height: 14),
               Wrap(spacing: 10, runSpacing: 10, children: [
-                swatch('aurora', 'Aurora (авто)', const Color(0xFF1B1233), const Color(0xFF7C5CFF), const Color(0xFFFF6FB1), Colors.white),
-                for (final p in pals) swatch(p.id, p.name, p.bg, p.a, p.b, p.fg),
+                swatch('aurora', 'Aurora', const PV(Color(0xFF120F22), Color(0xFF1B1233), Color(0xFF241A47), Color(0xFFEDEAFF), Color(0xFF7C5CFF), Color(0xFFFF6FB1)), const PV(Color(0xFFF1ECFF), Color(0xFFE8E0FF), Color(0xFFDDD2FF), Color(0xFF20143F), Color(0xFF7C5CFF), Color(0xFFFF6FB1))),
+                for (final p in pals) swatch(p.id, p.name, p.d, p.l),
               ]),
             ]),
           ),
@@ -1448,7 +1515,7 @@ class _ChatState extends State<Chat> {
   }
 
   Future<void> pickModel() async {
-    if (cur.key.isEmpty) {
+    if (cur.key.isEmpty && !cur.custom) {
       await settings();
       if (cur.key.isEmpty) return;
     }
@@ -1629,9 +1696,18 @@ class _ChatState extends State<Chat> {
                 leading: CircleAvatar(radius: 7, backgroundColor: pc(p)),
                 title: Text(p.name),
                 subtitle: Text(p.model, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11)),
-                trailing: p.id == cur.id
-                    ? Icon(Icons.check, color: Theme.of(ctx).colorScheme.primary)
-                    : (p.key.isEmpty ? const Icon(Icons.vpn_key_outlined, size: 16) : null),
+                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  if (p.id == cur.id) Icon(Icons.check, color: Theme.of(ctx).colorScheme.primary),
+                  IconButton(
+                    icon: const Icon(Icons.tune),
+                    tooltip: 'Выбрать модель',
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      setState(() => cur = p);
+                      pickModel();
+                    },
+                  ),
+                ]),
                 onTap: () async {
                   Navigator.pop(ctx);
                   setState(() => cur = p);
@@ -1963,7 +2039,7 @@ class _ChatState extends State<Chat> {
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: palOf(paletteId.value) != null ? [palOf(paletteId.value)!.bg, palOf(paletteId.value)!.bg] : (dark ? const [Color(0xFF120F22), Color(0xFF1B1233)] : const [Color(0xFFF1ECFF), Color(0xFFFFFFFF)]),
+            colors: palOf(paletteId.value) != null ? [palOf(paletteId.value)!.v(dark).bg, palOf(paletteId.value)!.v(dark).bg] : (dark ? const [Color(0xFF120F22), Color(0xFF1B1233)] : const [Color(0xFFF1ECFF), Color(0xFFFFFFFF)]),
           ),
         ),
         child: SafeArea(
@@ -2041,7 +2117,31 @@ class _SettingsState extends State<Settings> {
     await saveCustom();
     if (!mounted) return;
     setState(() => adding = false);
-    snack(err == null ? 'Добавлено: ${p.name} · ${p.model}' : 'Добавлено, но модели не загрузились ($err). Выберите модель вручную.');
+    snack(err == null ? 'Добавлено: ${p.name}. Выберите модель.' : 'Добавлено, но модели не загрузились ($err). Введите название модели вручную.');
+    pickModelFor(p);
+  }
+
+  Future<void> pickModelFor(Prov p) async {
+    if (p.key.isEmpty && !p.custom) {
+      snack('Сначала вставьте ключ');
+      return;
+    }
+    final m = await showModalBottomSheet<MInfo>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+      builder: (_) => ModelPicker(p),
+    );
+    if (m != null) {
+      setState(() {
+        p.model = m.id;
+        p.mods = m.mod;
+      });
+      final sp = await SharedPreferences.getInstance();
+      sp.setString('m_${p.id}', m.id);
+      sp.setStringList('mm_${p.id}', m.mod.toList());
+    }
   }
 
   Future<void> removeApi(Prov p) async {
@@ -2084,6 +2184,12 @@ class _SettingsState extends State<Settings> {
                 p.key = v.trim();
                 (await SharedPreferences.getInstance()).setString('k_${p.id}', p.key);
               },
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: () => pickModelFor(p),
+              icon: const Icon(Icons.tune),
+              label: Text(p.model.isEmpty ? 'Выбрать модель' : p.model, maxLines: 1, overflow: TextOverflow.ellipsis),
             ),
           ]),
         ),
