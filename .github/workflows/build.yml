@@ -33,7 +33,7 @@ jobs:
         run: |
           mkdir -p ~/.android
           base64 -d debug.keystore.b64 > ~/.android/debug.keystore
-      - name: Max refresh rate (ask Android for 90/120/144 Hz)
+      - name: Max refresh rate and file saving (MainActivity)
         run: |
           f=$(find android/app/src/main -name 'MainActivity.kt' | head -1)
           [ -n "$f" ] || exit 0
@@ -41,10 +41,50 @@ jobs:
           cat > "$f" <<EOF
           package $pkg
 
+          import android.content.ContentValues
+          import android.os.Build
           import android.os.Bundle
+          import android.os.Environment
+          import android.provider.MediaStore
           import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
 
           class MainActivity : FlutterActivity() {
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "freeai/files").setMethodCallHandler { call, result ->
+                      if (call.method == "save") {
+                          try {
+                              val name = call.argument<String>("name") ?: "file.txt"
+                              val data = call.argument<ByteArray>("data") ?: ByteArray(0)
+                              if (Build.VERSION.SDK_INT >= 29) {
+                                  val values = ContentValues()
+                                  values.put(MediaStore.Downloads.DISPLAY_NAME, name)
+                                  values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FreeAI")
+                                  val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                  if (uri == null) {
+                                      result.error("fail", "Не удалось создать файл", null)
+                                  } else {
+                                      val os = contentResolver.openOutputStream(uri)
+                                      if (os != null) {
+                                          os.write(data)
+                                          os.close()
+                                      }
+                                      result.success("Загрузки/FreeAI/" + name)
+                                  }
+                              } else {
+                                  result.error("old", "Нужен Android 10 или новее", null)
+                              }
+                          } catch (e: Throwable) {
+                              result.error("fail", e.message, null)
+                          }
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+              }
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   try {
