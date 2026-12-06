@@ -23,6 +23,7 @@ class Prov {
   String model, key = '';
   Set<String> mods = {'text'};
   bool custom = false;
+  bool paid = false; // куплены токены / платный тариф
   Prov(this.id, this.name, this.url, this.model, this.keyUrl, {this.gemini = false});
 }
 
@@ -244,6 +245,23 @@ class MInfo {
 
 int? _n(dynamic v) => v is num ? v.toInt() : null;
 
+// Модель бесплатная, если в названии есть «free» (например glm-5.3-flash:free).
+bool? freeByName(String id) => RegExp(r'(^|[:/_.\-])free($|[:/_.\-])', caseSensitive: false).hasMatch(id) ? true : null;
+
+// Если сервис сообщает цену (как OpenRouter), используем её.
+bool? priceFree(dynamic m) {
+  final pr = m is Map ? m['pricing'] : null;
+  if (pr is Map) return '${pr['prompt']}' == '0' && '${pr['completion']}' == '0';
+  return null;
+}
+
+Set<String>? modsOf(dynamic m) {
+  final a = m is Map ? m['architecture'] : null;
+  final im = a is Map ? a['input_modalities'] : null;
+  if (im is List && im.isNotEmpty) return im.map((e) => e.toString()).toSet();
+  return null;
+}
+
 Future<List<MInfo>> listModels(Prov p) async {
   final head = <String, String>{};
   late Uri uri;
@@ -275,20 +293,23 @@ Future<List<MInfo>> listModels(Prov p) async {
       out.add(MInfo(m['id'].toString(),
           ctx: _n(m['context_length']),
           mod: inm.map((e) => e.toString()).toSet(),
-          free: '${pr['prompt']}' == '0' && '${pr['completion']}' == '0'));
+          free: ('${pr['prompt']}' == '0' && '${pr['completion']}' == '0') || freeByName(m['id'].toString()) == true));
     }
   } else if (p.id == 'mistral') {
     for (final m in j['data']) {
       final v = m['capabilities']?['vision'] == true;
       out.add(MInfo(m['id'].toString(),
-          ctx: _n(m['max_context_length']), mod: v ? {'text', 'image'} : {'text'}));
+          ctx: _n(m['max_context_length']), mod: v ? {'text', 'image'} : {'text'}, free: freeByName(m['id'].toString())));
     }
   } else {
     for (final m in j['data']) {
       final id = m['id'].toString();
       if (id.contains('whisper') || id.contains('tts') || id.contains('playai')) continue;
       final v = id.contains('vision') || id.contains('llama-4');
-      out.add(MInfo(id, ctx: _n(m['context_window']), mod: v ? {'text', 'image'} : {'text'}));
+      out.add(MInfo(id,
+          ctx: _n(m['context_window'] ?? m['context_length']),
+          mod: modsOf(m) ?? (v ? {'text', 'image'} : {'text'}),
+          free: freeByName(id) ?? priceFree(m)));
     }
   }
   out.sort((a, b) {
@@ -659,12 +680,14 @@ class _MPState extends State<ModelPicker> {
     if (mounted) setState(() => loading = false);
   }
 
+  bool get hasFreeFlags => all.any((x) => x.free == true);
+
   List<MInfo> get vis => all.where((m) {
         if (!m.id.toLowerCase().contains(q.toLowerCase())) return false;
         if (onlyFree) {
           final s = chk[m.id];
           if (s == 'paid' || s == 'gone') return false;
-          if (m.free == false && s != 'ok') return false;
+          if (m.free != true && s != 'ok' && !widget.p.paid && (m.free == false || hasFreeFlags)) return false;
         }
         return true;
       }).toList();
@@ -679,14 +702,25 @@ class _MPState extends State<ModelPicker> {
       case '…': return (Icons.sync, Colors.blueGrey, 'проверяю');
     }
     if (m.free == true) return (Icons.check_circle_outline, Colors.green, 'бесплатная');
-    if (m.free == false) return (Icons.paid_outlined, Colors.orange, 'платная');
+    if (widget.p.paid) return (Icons.check_circle_outline, Colors.green, 'доступна (платный тариф)');
+    if (m.free == false || (m.free == null && hasFreeFlags)) return (Icons.paid_outlined, Colors.orange, 'платная');
     return (Icons.help_outline, Colors.grey, 'не проверена');
   }
 
   Future<void> check(String id) async {
     setState(() => chk[id] = '…');
     final r = await probe(widget.p, id);
-    (await SharedPreferences.getInstance()).setString('c_${widget.p.id}_$id', r);
+    final sp = await SharedPreferences.getInstance();
+    sp.setString('c_${widget.p.id}_$id', r);
+    if (r == 'ok' && !widget.p.paid) {
+      // Платная модель ответила: значит, токены есть. Включаем «платный тариф» сами.
+      for (final x in all) {
+        if (x.id == id && x.free == false) {
+          widget.p.paid = true;
+          sp.setBool('paid_${widget.p.id}', true);
+        }
+      }
+    }
     if (mounted) setState(() => chk[id] = r);
   }
 
@@ -745,7 +779,7 @@ class _MPState extends State<ModelPicker> {
           ),
           AnimatedSize(duration: const Duration(milliseconds: 250), child: legend ? legendRow(c) : const SizedBox(width: double.infinity)),
           Wrap(spacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
-            FilterChip(label: const Text('Только бесплатные'), selected: onlyFree, onSelected: (v) => setState(() => onlyFree = v)),
+            FilterChip(label: Text(widget.p.paid ? 'Только доступные' : 'Только бесплатные'), selected: onlyFree, onSelected: (v) => setState(() => onlyFree = v)),
             TextButton.icon(
               onPressed: checking ? null : checkAll,
               icon: const Icon(Icons.fact_check_outlined),
@@ -987,6 +1021,7 @@ class _ChatState extends State<Chat> {
       p.key = sp.getString('k_${p.id}') ?? '';
       p.model = sp.getString('m_${p.id}') ?? p.model;
       p.mods = (sp.getStringList('mm_${p.id}') ?? guessMods(p, p.model).toList()).toSet();
+      p.paid = sp.getBool('paid_${p.id}') ?? false;
     }
     final last = sp.getString('cur');
     cur = provs.firstWhere((p) => p.id == last, orElse: () => provs.first);
@@ -2190,6 +2225,17 @@ class _SettingsState extends State<Settings> {
               onPressed: () => pickModelFor(p),
               icon: const Icon(Icons.tune),
               label: Text(p.model.isEmpty ? 'Выбрать модель' : p.model, maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text('Платный тариф'),
+              subtitle: const Text('Токены куплены: платные модели будут отмечены как доступные', style: TextStyle(fontSize: 12)),
+              value: p.paid,
+              onChanged: (v) async {
+                setState(() => p.paid = v);
+                (await SharedPreferences.getInstance()).setBool('paid_${p.id}', v);
+              },
             ),
           ]),
         ),
