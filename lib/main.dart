@@ -165,9 +165,7 @@ http.Request _req(Prov p, List<Msg> h) {
     ];
     uri = Uri.parse('${p.url}/${p.model}:streamGenerateContent?alt=sse');
     body = {'contents': contents};
-    if (sysPrompt.isNotEmpty) {
-      body['systemInstruction'] = {'parts': [{'text': sysPrompt}]};
-    }
+    body['systemInstruction'] = {'parts': [{'text': sysEff()}]};
     if (webSearch) body['tools'] = [{'google_search': {}}];
   } else {
     head['Authorization'] = 'Bearer ${p.key}';
@@ -184,7 +182,7 @@ http.Request _req(Prov p, List<Msg> h) {
               : _txt(h[i], i == last)
         }
     ];
-    if (sysPrompt.isNotEmpty) msgs.insert(0, {'role': 'system', 'content': sysPrompt});
+    msgs.insert(0, {'role': 'system', 'content': sysEff()});
     uri = Uri.parse(p.url);
     body = {'model': p.model, 'messages': msgs, 'stream': true};
   }
@@ -416,6 +414,34 @@ Pal? palOf(String id) {
   return null;
 }
 
+const _fileCh = MethodChannel('freeai/files');
+
+const fileHint =
+    'Если пользователь просит файл, скрипт или большой фрагмент кода, выдавай его отдельным блоком кода и после названия языка пиши имя файла, например ```python main.py. Приложение покажет под блоком кнопки «Копировать» и «Файл» (сохранение в Загрузки). Не пиши, что не умеешь отправлять файлы: просто оформи содержимое файла таким блоком.';
+
+String sysEff() => sysPrompt.isEmpty ? fileHint : '$sysPrompt\n\n$fileHint';
+
+String extForLang(String l) =>
+    const {
+      'python': 'py', 'py': 'py', 'dart': 'dart', 'javascript': 'js', 'js': 'js', 'typescript': 'ts', 'ts': 'ts',
+      'html': 'html', 'css': 'css', 'json': 'json', 'kotlin': 'kt', 'kt': 'kt', 'java': 'java', 'c': 'c', 'cpp': 'cpp',
+      'c++': 'cpp', 'csharp': 'cs', 'cs': 'cs', 'go': 'go', 'rust': 'rs', 'rs': 'rs', 'bash': 'sh', 'sh': 'sh',
+      'shell': 'sh', 'zsh': 'sh', 'markdown': 'md', 'md': 'md', 'yaml': 'yml', 'yml': 'yml', 'xml': 'xml', 'sql': 'sql',
+      'csv': 'csv', 'php': 'php', 'ruby': 'rb', 'swift': 'swift', 'lua': 'lua', 'toml': 'toml', 'ini': 'ini', 'tex': 'tex', 'latex': 'tex',
+    }[l] ??
+    'txt';
+
+// Сохраняет файл в «Загрузки/FreeAI» (через родную часть приложения на Android 10+).
+Future<void> saveAndTell(BuildContext ctx, String name, String text) async {
+  final m = ScaffoldMessenger.of(ctx);
+  try {
+    final path = await _fileCh.invokeMethod<String>('save', {'name': name, 'data': Uint8List.fromList(utf8.encode(text))});
+    m.showSnackBar(SnackBar(content: Text('Сохранено: ${path ?? name}')));
+  } catch (e) {
+    m.showSnackBar(SnackBar(content: Text('Не удалось сохранить файл: $e')));
+  }
+}
+
 String normUrl(String u) {
   u = u.trim();
   if (!u.startsWith('http')) u = 'https://$u';
@@ -594,15 +620,51 @@ Widget md(String t, Color col, {bool live = false}) {
   for (var i = 0; i < parts.length; i++) {
     if (i.isOdd) {
       var code = parts[i];
+      var lang = '', fname = '';
       final nl = code.indexOf('\n');
-      if (nl >= 0 && nl < 20) code = code.substring(nl + 1);
-      kids.add(Container(
-        width: double.infinity,
-        margin: const EdgeInsets.symmetric(vertical: 6),
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(color: Colors.black.withAlpha(60), borderRadius: BorderRadius.circular(12)),
-        child: SelectableText(code.trimRight(), scrollPhysics: const NeverScrollableScrollPhysics(), style: TextStyle(fontFamily: 'monospace', fontSize: 13, color: col)),
-      ));
+      if (nl >= 0 && nl < 120) {
+        final info = code.substring(0, nl).trim();
+        code = code.substring(nl + 1);
+        final toks = info.split(RegExp(r'[\s:=,]+')).map((x) => x.replaceAll('"', '').replaceAll("'", '')).where((x) => x.isNotEmpty).toList();
+        if (toks.isNotEmpty && RegExp(r'^[A-Za-z0-9+#_\-]{1,15}$').hasMatch(toks.first)) lang = toks.first.toLowerCase();
+        for (final t in toks) {
+          if (RegExp(r'^[\w./\-]+\.[A-Za-z0-9]{1,6}$').hasMatch(t)) fname = t.split('/').last;
+        }
+      }
+      final shown = code.trimRight();
+      final fileName = fname.isNotEmpty ? fname : 'code.${extForLang(lang)}';
+      kids.add(Builder(builder: (ctx) {
+        Widget btn(IconData ic, String t, VoidCallback f) => TextButton.icon(
+              onPressed: f,
+              icon: Icon(ic, size: 15),
+              label: Text(t, style: const TextStyle(fontSize: 12)),
+              style: TextButton.styleFrom(foregroundColor: col, visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
+            );
+        return Container(
+          width: double.infinity,
+          margin: const EdgeInsets.symmetric(vertical: 6),
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(color: Colors.black.withAlpha(60), borderRadius: BorderRadius.circular(12)),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Container(
+              color: Colors.black.withAlpha(45),
+              padding: const EdgeInsets.fromLTRB(12, 2, 4, 2),
+              child: Row(children: [
+                Expanded(child: Text(fname.isNotEmpty ? fname : (lang.isEmpty ? 'код' : lang), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: col.withAlpha(190)))),
+                btn(Icons.copy_rounded, 'Копировать', () {
+                  Clipboard.setData(ClipboardData(text: shown));
+                  ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Код скопирован'), duration: Duration(seconds: 1)));
+                }),
+                if (!live) btn(Icons.download_rounded, 'Файл', () => saveAndTell(ctx, fileName, shown)),
+              ]),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(10),
+              child: SelectableText(shown, scrollPhysics: const NeverScrollableScrollPhysics(), style: TextStyle(fontFamily: 'monospace', fontSize: 13, color: col)),
+            ),
+          ]),
+        );
+      }));
     } else {
       final segs = live ? [parts[i]] : parts[i].split(r'$$');
       for (var k = 0; k < segs.length; k++) {
@@ -778,14 +840,14 @@ class _MPState extends State<ModelPicker> {
             onChanged: (v) => setState(() => q = v),
           ),
           AnimatedSize(duration: const Duration(milliseconds: 250), child: legend ? legendRow(c) : const SizedBox(width: double.infinity)),
-          Wrap(spacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          Align(alignment: Alignment.centerLeft, child: Wrap(spacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
             FilterChip(label: Text(widget.p.paid ? 'Только доступные' : 'Только бесплатные'), selected: onlyFree, onSelected: (v) => setState(() => onlyFree = v)),
             TextButton.icon(
               onPressed: checking ? null : checkAll,
               icon: const Icon(Icons.fact_check_outlined),
               label: Text(checking ? 'Проверяю...' : 'Проверить все (до 20)'),
             ),
-          ]),
+          ])),
           if (loading) const Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator()),
           if (err != null) Padding(padding: const EdgeInsets.all(8), child: Text('Не удалось загрузить список: $err')),
           if (q.trim().isNotEmpty)
@@ -1958,11 +2020,12 @@ class _ChatState extends State<Chat> {
           child: child,
         ),
         if (copy != null)
-          Row(mainAxisSize: MainAxisSize.min, children: [
+          Wrap(children: [
             act(Icons.copy_rounded, 'Копировать', () {
               Clipboard.setData(ClipboardData(text: copy));
               snack('Скопировано');
             }),
+            act(Icons.download_rounded, 'Файл', () => saveAndTell(c, 'free_ai_${DateTime.now().millisecondsSinceEpoch ~/ 1000}.md', copy)),
             if (regen != null) act(Icons.refresh_rounded, 'Повторить', regen),
           ]),
       ]),
