@@ -237,7 +237,10 @@ class NetImg extends StatefulWidget {
 class _NetImgState extends State<NetImg> {
   int retry = 0;
 
-  String get url => retry == 0 ? widget.url : '${widget.url}${widget.url.contains('?') ? '&' : '?'}r=$retry';
+  String get url {
+    final u = fixImgUrl(widget.url);
+    return retry == 0 ? u : '$u${u.contains('?') ? '&' : '?'}r=$retry';
+  }
 
   @override
   Widget build(BuildContext c) {
@@ -245,14 +248,36 @@ class _NetImgState extends State<NetImg> {
     Widget box(Widget child) => Container(
           width: 300,
           height: 300,
+          padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(color: cs.surfaceContainerHighest.withAlpha(140), borderRadius: BorderRadius.circular(16)),
           child: Center(child: child),
         );
     if (!widget.url.startsWith('http')) return Text('[${widget.alt}]');
+    if (isPolImg(widget.url) && polKey().isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: box(Column(mainAxisSize: MainAxisSize.min, children: [
+          Icon(Icons.key_rounded, size: 34, color: cs.primary),
+          const SizedBox(height: 10),
+          const Text('Для картинок нужен бесплатный ключ Pollinations', textAlign: TextAlign.center, style: TextStyle(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 6),
+          Text('Получите его на enter.pollinations.ai и вставьте в «Ключи API»', textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+          const SizedBox(height: 10),
+          FilledButton.tonalIcon(
+            onPressed: () async {
+              await Navigator.push(c, fade(const Settings()));
+              if (mounted) setState(() {});
+            },
+            icon: const Icon(Icons.add_link_rounded),
+            label: const Text('Добавить ключ'),
+          ),
+        ])),
+      );
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: GestureDetector(
-        onTap: () => Navigator.push(c, fade(ImgView(url, widget.alt))),
+        onTap: () => Navigator.push(c, fade(ImgView(url, widget.alt, link: widget.url))),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 360, maxHeight: 480),
           child: ClipRRect(
@@ -284,7 +309,9 @@ class _NetImgState extends State<NetImg> {
               errorBuilder: (_, __, ___) => box(Column(mainAxisSize: MainAxisSize.min, children: [
                 Icon(Icons.broken_image_outlined, size: 34, color: cs.onSurfaceVariant),
                 const SizedBox(height: 8),
-                const Text('Не удалось загрузить картинку'),
+                const Text('Не удалось загрузить картинку', textAlign: TextAlign.center),
+                if (isPolImg(widget.url))
+                  Text('Проверьте ключ Pollinations или его баланс', textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
                 TextButton.icon(onPressed: () => setState(() => retry++), icon: const Icon(Icons.refresh), label: const Text('Повторить')),
               ])),
             ),
@@ -296,8 +323,8 @@ class _NetImgState extends State<NetImg> {
 }
 
 class ImgView extends StatelessWidget {
-  final String url, alt;
-  const ImgView(this.url, this.alt, {super.key});
+  final String url, alt, link; // link — ссылка без ключа, её можно копировать
+  const ImgView(this.url, this.alt, {this.link = '', super.key});
 
   @override
   Widget build(BuildContext c) => Scaffold(
@@ -311,7 +338,7 @@ class ImgView extends StatelessWidget {
               icon: const Icon(Icons.link_rounded),
               tooltip: 'Копировать ссылку',
               onPressed: () {
-                Clipboard.setData(ClipboardData(text: url));
+                Clipboard.setData(ClipboardData(text: link.isEmpty ? url : link));
                 ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content: Text('Ссылка скопирована')));
               },
             ),

@@ -39,7 +39,32 @@ final provs = <Prov>[
   Prov('mistral', 'Mistral', 'https://api.mistral.ai/v1/chat/completions', 'mistral-small-latest', 'console.mistral.ai/api-keys'),
   Prov('openrouter', 'OpenRouter (free)', 'https://openrouter.ai/api/v1/chat/completions', 'meta-llama/llama-3.3-70b-instruct:free', 'openrouter.ai/keys'),
   Prov('cerebras', 'Cerebras', 'https://api.cerebras.ai/v1/chat/completions', 'llama3.1-8b', 'cloud.cerebras.ai'),
+  Prov('pollinations', 'Pollinations (+ картинки)', 'https://gen.pollinations.ai/v1/chat/completions', 'openai/gpt-5.4-nano', 'enter.pollinations.ai/keys'),
 ];
+
+// Ключ Pollinations нужен для генерации картинок (бесплатный, ключ вида sk_...).
+String polKey() => provs.firstWhere((p) => p.id == 'pollinations', orElse: () => provs.first).key;
+
+bool isPolImg(String u) => u.contains('pollinations.ai/prompt/') || u.contains('gen.pollinations.ai/image/');
+
+// ИИ пишет ссылку старого вида image.pollinations.ai/prompt/... — превращаем её в запрос к новому API с ключом.
+// Ключ в текст чата не попадает: подставляется только при показе.
+String fixImgUrl(String u) {
+  final uri = Uri.tryParse(u);
+  if (uri == null || !isPolImg(u)) return u;
+  final seg = uri.pathSegments;
+  final i = seg.indexOf(uri.host.startsWith('gen.') ? 'image' : 'prompt');
+  if (i < 0 || i + 1 >= seg.length) return u;
+  final prompt = seg.sublist(i + 1).join('/');
+  final q = <String, String>{'model': 'zimage'};
+  for (final k in ['width', 'height', 'seed']) {
+    final v = int.tryParse(uri.queryParameters[k] ?? '');
+    if (v != null) q[k] = '${k == 'seed' ? v : v.clamp(256, 1536)}';
+  }
+  final key = polKey();
+  if (key.isNotEmpty) q['key'] = key;
+  return Uri(scheme: 'https', host: 'gen.pollinations.ai', pathSegments: ['image', prompt], queryParameters: q).toString();
+}
 
 final themeMode = ValueNotifier<ThemeMode>(ThemeMode.system);
 int typeSpeed = 1; // фиксированная небольшая скорость печати (1 медленно ... 4 мгновенно)
@@ -312,14 +337,6 @@ Stream<Chunk> askStream(Prov p, List<Msg> h, {String? sys}) async* {
   }
 }
 
-// Короткий запрос без истории: например, превратить просьбу в промпт для картинки.
-Future<String> askOnce(Prov p, String sys, String q) async {
-  final b = StringBuffer();
-  await for (final c in askStream(p, [Msg('user', q)], sys: sys)) {
-    if (!c.think) b.write(c.t);
-  }
-  return b.toString().trim();
-}
 
 class MInfo {
   final String id;
@@ -509,17 +526,10 @@ const fileHint =
 
 const richHint =
     'Табличные данные (сравнения, расписания, списки с параметрами) оформляй markdown-таблицей: приложение покажет настоящую таблицу с кнопками «Копировать» и «CSV». '
-    'Если пользователь просит нарисовать, сгенерировать или показать картинку, вставь её в ответ так: ![краткое описание](https://image.pollinations.ai/prompt/ПОДРОБНЫЙ%20ПРОМПТ%20НА%20АНГЛИЙСКОМ?width=1024&height=1024&nologo=true) '
-    '(пробелы в промпте заменяй на %20, для вертикальной картинки width=768&height=1344). Приложение само загрузит и покажет картинку. Не говори, что не умеешь рисовать.';
+    'Если пользователь просит нарисовать, сгенерировать или показать картинку, вставь её в ответ так: ![краткое описание](https://image.pollinations.ai/prompt/ПОДРОБНЫЙ%20ПРОМПТ%20НА%20АНГЛИЙСКОМ?width=1024&height=1024&seed=СЛУЧАЙНОЕ_ЧИСЛО) '
+    '(пробелы в промпте заменяй на %20, seed — любое число до 9 цифр, для вертикальной картинки width=768&height=1344). Приложение само загрузит и покажет картинку. Не говори, что не умеешь рисовать.';
 
 String sysEff() => sysPrompt.isEmpty ? '$fileHint\n\n$richHint' : '$sysPrompt\n\n$fileHint\n\n$richHint';
-
-// Ссылка на бесплатную генерацию картинки (Pollinations, модель Flux, без ключа).
-String imgUrl(String prompt, {int w = 1024, int h = 1024}) {
-  final seed = math.Random().nextInt(1 << 30);
-  final p = Uri.encodeComponent(prompt).replaceAll('(', '%28').replaceAll(')', '%29');
-  return 'https://image.pollinations.ai/prompt/$p?width=$w&height=$h&seed=$seed&nologo=true&model=flux';
-}
 
 Future<void> saveImage(BuildContext ctx, String url) async {
   final m = ScaffoldMessenger.of(ctx);
@@ -647,6 +657,7 @@ Color pc(Prov p) => const {
       'mistral': Color(0xFFFA520F),
       'openrouter': Color(0xFF6467F2),
       'cerebras': Color(0xFF0E7C86),
+      'pollinations': Color(0xFF2EA043),
     }[p.id] ??
     Colors.primaries[p.id.hashCode.abs() % Colors.primaries.length];
 

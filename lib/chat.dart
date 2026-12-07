@@ -11,9 +11,6 @@ class _ChatState extends State<Chat> {
   bool _stopped = false;
   String chatQ = '';
   bool cWeb = false, cUrl = false, cWiki = false, cTime = false;
-  bool cDraw = false; // режим «Рисование»: сообщение превращается в картинку
-  int drawAspect = 0; // 0 квадрат, 1 вертикаль, 2 горизонталь
-  static const aspects = [(1024, 1024, 'Квадрат'), (768, 1344, 'Вертикаль'), (1344, 768, 'Горизонталь')];
   final atts = <Att>[];
   final ctl = TextEditingController();
   final scroll = ScrollController();
@@ -87,9 +84,6 @@ class _ChatState extends State<Chat> {
     cUrl = sp.getBool('c_url') ?? false;
     cWiki = sp.getBool('c_wiki') ?? false;
     cTime = sp.getBool('c_time') ?? false;
-    cDraw = sp.getBool('c_draw') ?? false;
-    final ar = sp.getInt('draw_ar') ?? 0;
-    drawAspect = ar >= 0 && ar < aspects.length ? ar : 0;
     showThink = sp.getBool('think') ?? true;
     voiceMode = sp.getBool('voice') ?? false;
     try {
@@ -212,8 +206,6 @@ class _ChatState extends State<Chat> {
     sp.setBool('c_url', cUrl);
     sp.setBool('c_wiki', cWiki);
     sp.setBool('c_time', cTime);
-    sp.setBool('c_draw', cDraw);
-    sp.setInt('draw_ar', drawAspect);
   }
 
   Future<String> gatherExtra(String t) async {
@@ -251,7 +243,6 @@ class _ChatState extends State<Chat> {
           ),
         );
     final kids = <Widget>[
-      if (cDraw) chip(Icons.brush_rounded, 'Рисование · ${aspects[drawAspect].$3}', () { setState(() => cDraw = false); saveConn(); }),
       if (cWeb && cur.gemini) chip(Icons.travel_explore, 'Поиск Google', () { setState(() => cWeb = false); saveConn(); }),
       if (cUrl) chip(Icons.link_rounded, 'Ссылки', () { setState(() => cUrl = false); saveConn(); }),
       if (cWiki) chip(Icons.menu_book_outlined, 'Википедия', () { setState(() => cWiki = false); saveConn(); }),
@@ -312,34 +303,6 @@ class _ChatState extends State<Chat> {
                 const Divider(height: 28),
                 Padding(
                   padding: const EdgeInsets.only(left: 12, bottom: 4),
-                  child: Text('Создание', style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-                ),
-                sw(Icons.brush_rounded, 'Рисование', 'Сообщение превратится в картинку (бесплатно, без ключа)', cDraw, (x) => cDraw = x),
-                AnimatedSize(
-                  duration: const Duration(milliseconds: 200),
-                  child: !cDraw
-                      ? const SizedBox(width: double.infinity)
-                      : Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                          child: SizedBox(
-                            width: double.infinity,
-                            child: SegmentedButton<int>(
-                              showSelectedIcon: false,
-                              segments: [for (var i = 0; i < aspects.length; i++) ButtonSegment(value: i, label: Text(aspects[i].$3, style: const TextStyle(fontSize: 12)))],
-                              selected: {drawAspect},
-                              onSelectionChanged: (v) {
-                                drawAspect = v.first;
-                                set(() {});
-                                setState(() {});
-                                saveConn();
-                              },
-                            ),
-                          ),
-                        ),
-                ),
-                const Divider(height: 28),
-                Padding(
-                  padding: const EdgeInsets.only(left: 12, bottom: 4),
                   child: Text('Коннекторы', style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
                 ),
                 sw(Icons.travel_explore, 'Поиск Google', cur.gemini ? 'Gemini ищет свежие данные в интернете' : 'Работает только с Gemini', cWeb, (x) => cWeb = x, enabled: cur.gemini),
@@ -356,7 +319,6 @@ class _ChatState extends State<Chat> {
     var t = ctl.text.trim();
     if ((t.isEmpty && atts.isEmpty) || busy) return;
     stopSpeak();
-    if (cDraw && t.isNotEmpty) return drawImage(t);
     if (cur.key.isEmpty && !cur.custom) {
       await settings();
       if (cur.key.isEmpty) return;
@@ -379,45 +341,6 @@ class _ChatState extends State<Chat> {
       um.extra = await gatherExtra(t);
     }
     await _run();
-  }
-
-  // Режим «Рисование»: текущий ИИ (если есть ключ) переводит просьбу в английский промпт, картинку рисует Pollinations.
-  Future<void> drawImage(String t) async {
-    HapticFeedback.lightImpact();
-    ctl.clear();
-    final myId = chatId;
-    final reply = Msg('assistant', '')
-      ..live = true
-      ..model = 'Рисование · Flux'
-      ..prov = cur.id
-      ..ts = DateTime.now().millisecondsSinceEpoch;
-    setState(() {
-      hist.add(Msg('user', '🎨 $t'));
-      hist.add(reply);
-      busy = true;
-    });
-    _follow = true;
-    toBottom();
-    var prompt = t;
-    if (cur.key.isNotEmpty || cur.custom) {
-      try {
-        webSearch = false;
-        final en = await askOnce(
-          cur,
-          'You write prompts for an image generator. Turn the user request into one vivid, detailed English prompt (subject, style, lighting, composition). Reply with the prompt only, no quotes, no explanations.',
-          t,
-        ).timeout(const Duration(seconds: 25));
-        if (en.isNotEmpty && en.length < 1500) prompt = en.replaceAll(RegExp(r'^["«]+|["»]+$'), '');
-      } catch (_) {}
-    }
-    final a = aspects[drawAspect];
-    final alt = t.replaceAll(RegExp(r'[\[\]\n]'), ' ');
-    reply
-      ..text = '![$alt](${imgUrl(prompt, w: a.$1, h: a.$2)})'
-      ..live = false;
-    if (chatId == myId) saveChat();
-    if (mounted) setState(() => busy = false);
-    toBottom();
   }
 
   Future<void> voiceInput() async {
@@ -463,7 +386,7 @@ class _ChatState extends State<Chat> {
                 Navigator.pop(ctx);
                 stopSpeak();
                 setState(() {
-                  ctl.text = m.text.startsWith('🎨 ') ? m.text.substring(3) : m.text;
+                  ctl.text = m.text;
                   ctl.selection = TextSelection.collapsed(offset: ctl.text.length);
                   atts
                     ..clear()
@@ -484,10 +407,6 @@ class _ChatState extends State<Chat> {
     stopSpeak();
     if (hist.last.role == 'assistant') setState(() => hist.removeLast());
     if (hist.isEmpty || hist.last.role != 'user') return;
-    if (hist.last.text.startsWith('🎨 ')) {
-      final t = hist.removeLast().text.substring(3);
-      return drawImage(t);
-    }
     await _run();
   }
 
@@ -1381,7 +1300,7 @@ class _ChatState extends State<Chat> {
                 minLines: 1,
                 maxLines: 6,
                 textCapitalization: TextCapitalization.sentences,
-                decoration: InputDecoration(hintText: cDraw ? 'Опишите картинку…' : 'Спросите что угодно…', border: InputBorder.none),
+                decoration: InputDecoration(hintText: 'Спросите что угодно…', border: InputBorder.none),
               ),
             ),
             if (!busy)
@@ -1402,7 +1321,7 @@ class _ChatState extends State<Chat> {
                   duration: const Duration(milliseconds: 200),
                   child: busy
                       ? Icon(Icons.stop_rounded, key: ValueKey('b'), color: onBrand)
-                      : Icon(cDraw ? Icons.brush_rounded : Icons.arrow_upward_rounded, key: ValueKey(cDraw ? 'd' : 's'), color: has ? onBrand : cs.onSurfaceVariant),
+                      : Icon(Icons.arrow_upward_rounded, key: const ValueKey('s'), color: has ? onBrand : cs.onSurfaceVariant),
                 ),
               ),
             ),
