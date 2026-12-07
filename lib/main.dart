@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
@@ -52,6 +53,8 @@ class Msg {
   String text;
   bool live = false;
   String extra = '';
+  String prov = '', model = '';
+  int ts = 0;
   final List<Att> atts;
   Msg(this.role, this.text, [this.atts = const []]);
 }
@@ -610,6 +613,42 @@ List<Widget> para(String t, TextStyle st, {bool math = true}) {
   return out;
 }
 
+String _hi() {
+  final h = DateTime.now().hour;
+  return h < 5 ? 'Доброй ночи' : h < 12 ? 'Доброе утро' : h < 18 ? 'Добрый день' : 'Добрый вечер';
+}
+
+// Лёгкая подсветка кода: комментарии, строки, числа, ключевые слова.
+List<InlineSpan> hl(String code, String lang, ColorScheme cs, Color base) {
+  if (code.length > 20000) return [TextSpan(text: code)];
+  const hashL = {'python', 'py', 'bash', 'sh', 'shell', 'zsh', 'yaml', 'yml', 'ruby', 'rb', 'toml', 'ini', 'r', 'conf', 'dockerfile', 'make'};
+  final cm = hashL.contains(lang) ? r'#[^\n]*' : r'//[^\n]*|/\*[\s\S]*?\*/';
+  final dq = r'"(?:\\.|[^"\\\n])*"';
+  final sq = r"'(?:\\.|[^'\\\n])*'";
+  const kws = 'abstract|and|as|async|await|break|case|catch|class|const|continue|def|default|del|do|elif|else|enum|except|export|extends|false|final|finally|fn|for|from|fun|func|function|if|implements|import|in|interface|is|lambda|let|match|new|none|not|null|of|or|override|package|pass|private|public|raise|return|static|struct|super|switch|then|this|throw|true|try|type|val|var|void|while|with|yield|None|True|False|self|fi|done|echo';
+  final re = RegExp('($cm)|($dq|$sq)|(\\b\\d+(?:\\.\\d+)?\\b)|(\\b(?:$kws)\\b)');
+  final out = <InlineSpan>[];
+  var pos = 0;
+  for (final m in re.allMatches(code)) {
+    if (m.start > pos) out.add(TextSpan(text: code.substring(pos, m.start)));
+    final t = m[0]!;
+    TextStyle st;
+    if (m[1] != null) {
+      st = TextStyle(color: base.withAlpha(120), fontStyle: FontStyle.italic);
+    } else if (m[2] != null) {
+      st = TextStyle(color: cs.secondary);
+    } else if (m[3] != null) {
+      st = TextStyle(color: cs.tertiary);
+    } else {
+      st = TextStyle(color: cs.primary, fontWeight: FontWeight.w600);
+    }
+    out.add(TextSpan(text: t, style: st));
+    pos = m.end;
+  }
+  if (pos < code.length) out.add(TextSpan(text: code.substring(pos)));
+  return out;
+}
+
 Widget md(String t, Color col, {bool live = false}) {
   final st = TextStyle(color: col, height: 1.4, fontSize: 15.5);
   t = t
@@ -660,7 +699,10 @@ Widget md(String t, Color col, {bool live = false}) {
             ),
             Padding(
               padding: const EdgeInsets.all(10),
-              child: SelectableText(shown, scrollPhysics: const NeverScrollableScrollPhysics(), style: TextStyle(fontFamily: 'monospace', fontSize: 13, color: col)),
+              child: SelectableText.rich(
+                TextSpan(style: TextStyle(fontFamily: 'monospace', fontSize: 13, color: col, height: 1.35), children: hl(shown, lang, Theme.of(ctx).colorScheme, col)),
+                scrollPhysics: const NeverScrollableScrollPhysics(),
+              ),
             ),
           ]),
         );
@@ -1029,9 +1071,9 @@ class ChatRec {
   ChatRec(this.id, this.title, this.prov, this.model, this.ts, this.msgs, {this.named = false, this.pinned = false});
   Map<String, dynamic> toJson() => {
         'id': id, 't': title, 'p': prov, 'm': model, 'ts': ts, 'n': named, 'pin': pinned,
-        'msgs': [for (final m in msgs) {'r': m.role, 'c': _saved(m)}],
+        'msgs': [for (final m in msgs) {'r': m.role, 'c': _saved(m), 'mo': m.model, 'pv': m.prov, 'tm': m.ts}],
       };
-  static ChatRec fromJson(Map j) => ChatRec(j['id'], j['t'], j['p'], j['m'], j['ts'], [for (final m in j['msgs']) Msg(m['r'], m['c'])], named: j['n'] == true, pinned: j['pin'] == true);
+  static ChatRec fromJson(Map j) => ChatRec(j['id'], j['t'], j['p'], j['m'], j['ts'], [for (final m in j['msgs']) Msg(m['r'], m['c'])..model = '${m['mo'] ?? ''}'..prov = '${m['pv'] ?? ''}'..ts = (m['tm'] is int ? m['tm'] as int : 0)], named: j['n'] == true, pinned: j['pin'] == true);
 }
 
 class Chat extends StatefulWidget {
@@ -1054,8 +1096,28 @@ class _ChatState extends State<Chat> {
   final atts = <Att>[];
   final ctl = TextEditingController();
   final scroll = ScrollController();
+  bool _follow = true; // автопрокрутка за печатью, пока вы сами не листаете
+  final liveTick = ValueNotifier<int>(0);
+  final showDown = ValueNotifier<bool>(false);
+
+  bool _onScroll(ScrollNotification n) {
+    if (n.metrics.axis != Axis.vertical) return false;
+    final gap = n.metrics.maxScrollExtent - n.metrics.pixels;
+    if (n is ScrollStartNotification && n.dragDetails != null) _follow = false;
+    if (n is UserScrollNotification && n.direction != ScrollDirection.idle) _follow = false;
+    if (n is ScrollEndNotification) _follow = gap < 40;
+    final far = gap > 220;
+    if (showDown.value != far) showDown.value = far;
+    return false;
+  }
   Prov cur = provs.first;
   bool busy = false;
+  static const ideaCards = <(IconData, String, String)>[
+    (Icons.lightbulb_outline_rounded, 'Идея для проекта', 'Придумай идею для мини-проекта'),
+    (Icons.code_rounded, 'Написать код', 'Напиши скрипт на Python, который переименовывает файлы в папке'),
+    (Icons.school_outlined, 'Объяснить просто', 'Объясни простыми словами, как работает ИИ'),
+    (Icons.edit_note_rounded, 'Стих или текст', 'Напиши короткий стих про осень'),
+  ];
   static const ideas = ['Объясни простыми словами, как работает ИИ', 'Придумай идею для мини-проекта', 'Составь план тренировок на неделю', 'Напиши короткий стих про осень'];
 
   @override
@@ -1372,11 +1434,16 @@ class _ChatState extends State<Chat> {
   Future<void> _run() async {
     final myId = chatId;
     webSearch = cWeb && cur.gemini;
-    final reply = Msg('assistant', '')..live = true;
+    final reply = Msg('assistant', '')
+      ..live = true
+      ..model = cur.model
+      ..prov = cur.id
+      ..ts = DateTime.now().millisecondsSinceEpoch;
     setState(() {
       hist.add(reply);
       busy = true;
     });
+    _follow = true;
     toBottom();
     final ctx = hist.sublist(0, hist.length - 1);
     _pending = '';
@@ -1409,12 +1476,12 @@ class _ChatState extends State<Chat> {
           final chunk = take(_pending, math.min(n, typeSpeed >= 4 ? 400 : 90));
           _pending = _pending.substring(chunk.length);
           reply.text += chunk;
-          if (mounted) setState(() {});
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (scroll.hasClients && scroll.position.maxScrollExtent - scroll.offset < 180) {
-              scroll.jumpTo(scroll.position.maxScrollExtent);
-            }
-          });
+          liveTick.value++;
+          if (_follow) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (_follow && scroll.hasClients) scroll.jumpTo(scroll.position.maxScrollExtent);
+            });
+          }
         }
       } else if (streamDone) {
         alive = false;
@@ -1445,7 +1512,7 @@ class _ChatState extends State<Chat> {
     if (reply.text.isEmpty) reply.text = _stopped ? '(остановлено)' : '(пустой ответ)';
     if (chatId == myId) saveChat();
     if (mounted) setState(() => busy = false);
-    toBottom();
+    if (_follow) toBottom();
   }
 
   List<ChatRec> get shownChats {
@@ -1969,7 +2036,7 @@ class _ChatState extends State<Chat> {
             ),
           ),
           const SizedBox(height: 22),
-          Text('Чем помочь?', style: Theme.of(c).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800)),
+          Text('${_hi()}!\nЧем помочь?', textAlign: TextAlign.center, style: Theme.of(c).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800, height: 1.25)),
           const SizedBox(height: 8),
           Text(cur.key.isEmpty ? 'Добавьте бесплатный ключ ${cur.name}, чтобы начать' : 'Напишите вопрос, прикрепите файл или выберите идею',
               textAlign: TextAlign.center, style: TextStyle(color: cs.onSurfaceVariant)),
@@ -1977,63 +2044,119 @@ class _ChatState extends State<Chat> {
           if (cur.key.isEmpty)
             FilledButton.icon(onPressed: settings, icon: const Icon(Icons.key_rounded), label: const Text('Добавить ключ'))
           else
-            Wrap(spacing: 8, runSpacing: 8, alignment: WrapAlignment.center, children: [
-              for (var i = 0; i < ideas.length; i++)
-                pop(ActionChip(label: Text(ideas[i]), onPressed: () { ctl.text = ideas[i]; send(); }), ms: 400 + i * 130),
+            Wrap(spacing: 10, runSpacing: 10, alignment: WrapAlignment.center, children: [
+              for (var i = 0; i < ideaCards.length; i++)
+                pop(
+                  SizedBox(
+                    width: (MediaQuery.of(c).size.width - 58) / 2,
+                    child: Material(
+                      color: cs.surfaceContainerHighest.withAlpha(110),
+                      borderRadius: BorderRadius.circular(18),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(18),
+                        onTap: () {
+                          ctl.text = ideaCards[i].$3;
+                          send();
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Icon(ideaCards[i].$1, color: cs.primary, size: 22),
+                            const SizedBox(height: 10),
+                            Text(ideaCards[i].$2, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5)),
+                          ]),
+                        ),
+                      ),
+                    ),
+                  ),
+                  ms: 350 + i * 110,
+                ),
             ]),
         ]),
       ),
     );
   }
 
-  Widget bubble(BuildContext c, bool u, Widget child, {String? copy, VoidCallback? regen}) {
+  String _hm(int ms) {
+    final t = DateTime.fromMillisecondsSinceEpoch(ms);
+    return '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+  }
+
+  Widget aiHeader(BuildContext c, Msg? m) {
     final cs = Theme.of(c).colorScheme;
-    Widget act(IconData i, String t, VoidCallback f) => InkWell(
-          borderRadius: BorderRadius.circular(8),
-          onTap: f,
-          child: Padding(
-            padding: const EdgeInsets.all(6),
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Icon(i, size: 14, color: cs.onSurfaceVariant),
-              const SizedBox(width: 4),
-              Text(t, style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
-            ]),
+    final p = provs.firstWhere((x) => x.id == (m?.prov ?? ''), orElse: () => cur);
+    final col = pc(p);
+    final name = (m?.model ?? '').isNotEmpty ? m!.model : p.name;
+    return Row(children: [
+      Container(
+        width: 24,
+        height: 24,
+        decoration: BoxDecoration(
+          gradient: LinearGradient(colors: [col, col.withAlpha(150)], begin: Alignment.topLeft, end: Alignment.bottomRight),
+          shape: BoxShape.circle,
+        ),
+        child: const Icon(Icons.auto_awesome, size: 14, color: Colors.white),
+      ),
+      const SizedBox(width: 8),
+      Flexible(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13))),
+      if ((m?.ts ?? 0) > 0) Padding(padding: const EdgeInsets.only(left: 8), child: Text(_hm(m!.ts), style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant))),
+    ]);
+  }
+
+  Widget bubble(BuildContext c, bool u, Widget child, {String? copy, VoidCallback? regen, Msg? msg}) {
+    final cs = Theme.of(c).colorScheme;
+    Widget iact(IconData i, String tip, VoidCallback f) => Tooltip(
+          message: tip,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: f,
+            child: Padding(padding: const EdgeInsets.all(8), child: Icon(i, size: 18, color: cs.onSurfaceVariant)),
           ),
         );
+    if (!u) {
+      return Container(
+        margin: const EdgeInsets.symmetric(vertical: 8),
+        width: double.infinity,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          aiHeader(c, msg),
+          const SizedBox(height: 8),
+          child,
+          if (copy != null)
+            Row(children: [
+              iact(Icons.copy_rounded, 'Копировать', () {
+                Clipboard.setData(ClipboardData(text: copy));
+                snack('Скопировано');
+              }),
+              iact(Icons.download_rounded, 'Сохранить как файл', () => saveAndTell(c, 'free_ai_${DateTime.now().millisecondsSinceEpoch ~/ 1000}.md', copy)),
+              if (regen != null) iact(Icons.refresh_rounded, 'Повторить', regen),
+            ]),
+        ]),
+      );
+    }
     return Container(
-      margin: const EdgeInsets.symmetric(vertical: 5),
+      margin: const EdgeInsets.symmetric(vertical: 6),
       constraints: BoxConstraints(maxWidth: MediaQuery.of(c).size.width * .84),
-      child: Column(crossAxisAlignment: u ? CrossAxisAlignment.end : CrossAxisAlignment.start, children: [
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-          decoration: BoxDecoration(
-            gradient: u ? brand : null,
-            color: u ? null : cs.surfaceContainerHighest,
-            borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(20),
-              topRight: const Radius.circular(20),
-              bottomLeft: Radius.circular(u ? 20 : 4),
-              bottomRight: Radius.circular(u ? 4 : 20),
-            ),
-            boxShadow: [BoxShadow(color: Colors.black.withAlpha(22), blurRadius: 8, offset: const Offset(0, 2))],
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        decoration: BoxDecoration(
+          gradient: brand,
+          borderRadius: const BorderRadius.only(
+            topLeft: Radius.circular(20),
+            topRight: Radius.circular(20),
+            bottomLeft: Radius.circular(20),
+            bottomRight: Radius.circular(5),
           ),
-          child: child,
+          boxShadow: [BoxShadow(color: brand.colors.first.withAlpha(60), blurRadius: 12, offset: const Offset(0, 4))],
         ),
-        if (copy != null)
-          Wrap(children: [
-            act(Icons.copy_rounded, 'Копировать', () {
-              Clipboard.setData(ClipboardData(text: copy));
-              snack('Скопировано');
-            }),
-            act(Icons.download_rounded, 'Файл', () => saveAndTell(c, 'free_ai_${DateTime.now().millisecondsSinceEpoch ~/ 1000}.md', copy)),
-            if (regen != null) act(Icons.refresh_rounded, 'Повторить', regen),
-          ]),
-      ]),
+        child: child,
+      ),
     );
   }
 
-  Widget msgs(BuildContext c) => ListView.builder(
-        key: const ValueKey('m'),
+  Widget msgs(BuildContext c) => NotificationListener<ScrollNotification>(
+      key: const ValueKey('m'),
+      onNotification: _onScroll,
+      child: ListView.builder(
         controller: scroll,
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
         itemCount: hist.length,
@@ -2045,10 +2168,15 @@ class _ChatState extends State<Chat> {
                   if (m.atts.isNotEmpty) Padding(padding: const EdgeInsets.only(bottom: 8), child: Wrap(spacing: 6, runSpacing: 6, children: m.atts.map((a) => thumb(a)).toList())),
                   md(m.text, onBrand),
                 ])
-              : (m.text.isEmpty ? const TypingDots() : md(m.text, Theme.of(c).colorScheme.onSurface, live: m.live));
-          return pop(Align(alignment: u ? Alignment.centerRight : Alignment.centerLeft, child: bubble(c, u, content, copy: (u || m.live || m.text.isEmpty) ? null : m.text, regen: (!u && !busy && i == hist.length - 1) ? regen : null)));
+              : (m.live
+                  ? ValueListenableBuilder<int>(
+                      valueListenable: liveTick,
+                      builder: (_, __, ___) => m.text.isEmpty ? const TypingDots() : md(m.text, Theme.of(c).colorScheme.onSurface, live: true),
+                    )
+                  : (m.text.isEmpty ? const TypingDots() : md(m.text, Theme.of(c).colorScheme.onSurface)));
+          return pop(Align(alignment: u ? Alignment.centerRight : Alignment.centerLeft, child: bubble(c, u, content, copy: (u || m.live || m.text.isEmpty) ? null : m.text, regen: (!u && !busy && i == hist.length - 1) ? regen : null, msg: m)));
         },
-      );
+      ));
 
   Widget attStrip() => AnimatedSize(
         duration: const Duration(milliseconds: 250),
@@ -2090,6 +2218,7 @@ class _ChatState extends State<Chat> {
           decoration: BoxDecoration(
             color: cs.surfaceContainerHigh,
             borderRadius: BorderRadius.circular(28),
+            border: Border.all(color: cs.outlineVariant),
             boxShadow: [BoxShadow(color: Colors.black.withAlpha(30), blurRadius: 16, offset: const Offset(0, 4))],
           ),
           child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
@@ -2100,7 +2229,7 @@ class _ChatState extends State<Chat> {
                 minLines: 1,
                 maxLines: 6,
                 textCapitalization: TextCapitalization.sentences,
-                decoration: const InputDecoration(hintText: 'Сообщение...', border: InputBorder.none),
+                decoration: const InputDecoration(hintText: 'Спросите что угодно…', border: InputBorder.none),
               ),
             ),
             AnimatedContainer(
@@ -2143,7 +2272,34 @@ class _ChatState extends State<Chat> {
         child: SafeArea(
           child: Column(children: [
             header(c),
-            Expanded(child: AnimatedSwitcher(duration: const Duration(milliseconds: 220), child: hist.isEmpty && !busy ? empty(c) : msgs(c))),
+            Divider(height: 1, thickness: .5, color: Theme.of(c).colorScheme.outlineVariant.withAlpha(120)),
+            Expanded(
+              child: Stack(children: [
+                Positioned.fill(child: AnimatedSwitcher(duration: const Duration(milliseconds: 220), child: hist.isEmpty && !busy ? empty(c) : msgs(c))),
+                Positioned(
+                  right: 14,
+                  bottom: 10,
+                  child: ValueListenableBuilder<bool>(
+                    valueListenable: showDown,
+                    builder: (_, v, __) => IgnorePointer(
+                      ignoring: !v || hist.isEmpty,
+                      child: AnimatedOpacity(
+                        opacity: v && hist.isNotEmpty ? 1 : 0,
+                        duration: const Duration(milliseconds: 150),
+                        child: FloatingActionButton.small(
+                          heroTag: null,
+                          onPressed: () {
+                            _follow = true;
+                            toBottom();
+                          },
+                          child: const Icon(Icons.arrow_downward_rounded),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ]),
+            ),
             input(c),
           ]),
         ),
@@ -2280,44 +2436,4 @@ class _SettingsState extends State<Settings> {
               ),
               onChanged: (v) async {
                 p.key = v.trim();
-                (await SharedPreferences.getInstance()).setString('k_${p.id}', p.key);
-              },
-            ),
-            const SizedBox(height: 10),
-            OutlinedButton.icon(
-              onPressed: () => pickModelFor(p),
-              icon: const Icon(Icons.tune),
-              label: Text(p.model.isEmpty ? 'Выбрать модель' : p.model, maxLines: 1, overflow: TextOverflow.ellipsis),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              title: const Text('Платный тариф'),
-              subtitle: const Text('Токены куплены: платные модели будут отмечены как доступные', style: TextStyle(fontSize: 12)),
-              value: p.paid,
-              onChanged: (v) async {
-                setState(() => p.paid = v);
-                (await SharedPreferences.getInstance()).setBool('paid_${p.id}', v);
-              },
-            ),
-          ]),
-        ),
-      );
-
-  @override
-  Widget build(BuildContext c) => Scaffold(
-        appBar: AppBar(
-          title: const Text('Ключи API', style: TextStyle(fontWeight: FontWeight.w700)),
-          bottom: adding ? const PreferredSize(preferredSize: Size.fromHeight(3), child: LinearProgressIndicator()) : null,
-        ),
-        body: ListView(padding: const EdgeInsets.all(16), children: [
-          for (var i = 0; i < provs.length; i++) pop(card(c, provs[i]), ms: 300 + i * 90),
-          FilledButton.tonalIcon(
-            onPressed: adding ? null : addApi,
-            icon: const Icon(Icons.add_link_rounded),
-            label: const Text('Добавить свой API'),
-          ),
-          const SizedBox(height: 24),
-        ]),
-      );
-}
+                (await SharedP
