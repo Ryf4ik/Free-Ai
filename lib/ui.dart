@@ -71,12 +71,318 @@ Widget md(String t, Color col, {bool live = false}) {
             ),
           ));
         } else if (seg.trim().isNotEmpty) {
-          kids.addAll(para(seg, st, math: !live));
+          kids.addAll(blocks(seg, st, live));
         }
       }
     }
   }
   return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: kids);
+}
+
+final _imgRe = RegExp(r'!\[([^\]\n]*)\]\(([^)\n]+)\)');
+
+bool _isRow(String l) {
+  final s = l.trim();
+  return s.startsWith('|') && s.length > 1;
+}
+
+bool _isSep(String l) => RegExp(r'^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$').hasMatch(l);
+
+List<String> _cells(String l) {
+  var s = l.trim();
+  if (s.startsWith('|')) s = s.substring(1);
+  if (s.endsWith('|') && !s.endsWith(r'\|')) s = s.substring(0, s.length - 1);
+  return s.split(RegExp(r'(?<!\\)\|')).map((c) => c.trim().replaceAll(r'\|', '|')).toList();
+}
+
+// Текст между блоками кода: таблицы, цитаты, картинки и обычные абзацы.
+List<Widget> blocks(String seg, TextStyle st, bool live) {
+  final out = <Widget>[];
+  final lines = seg.split('\n');
+  final buf = <String>[];
+  void flushText() {
+    final t = buf.join('\n');
+    buf.clear();
+    if (t.trim().isEmpty) return;
+    var pos = 0;
+    for (final m in _imgRe.allMatches(t)) {
+      final before = t.substring(pos, m.start);
+      if (before.trim().isNotEmpty) out.addAll(para(before, st, math: !live));
+      out.add(NetImg(m[2]!.trim().replaceAll(' ', '%20'), m[1]!.trim()));
+      pos = m.end;
+    }
+    final rest = t.substring(pos);
+    if (rest.trim().isNotEmpty) out.addAll(para(rest, st, math: !live));
+  }
+
+  var i = 0;
+  while (i < lines.length) {
+    final l = lines[i];
+    if (_isRow(l) && i + 1 < lines.length && _isSep(lines[i + 1])) {
+      flushText();
+      final rows = <String>[l];
+      i += 2;
+      while (i < lines.length && _isRow(lines[i])) {
+        rows.add(lines[i]);
+        i++;
+      }
+      out.add(MdTable(rows, st, live: live));
+      continue;
+    }
+    if (l.trimLeft().startsWith('>')) {
+      flushText();
+      final q = <String>[];
+      while (i < lines.length && lines[i].trimLeft().startsWith('>')) {
+        q.add(lines[i].trimLeft().substring(1).replaceFirst(RegExp(r'^ '), ''));
+        i++;
+      }
+      final col = st.color ?? Colors.grey;
+      out.add(Container(
+        margin: const EdgeInsets.symmetric(vertical: 4),
+        padding: const EdgeInsets.fromLTRB(12, 2, 4, 2),
+        decoration: BoxDecoration(border: Border(left: BorderSide(color: col.withAlpha(120), width: 3))),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: para(q.join('\n'), st.copyWith(color: col.withAlpha(210), fontStyle: FontStyle.italic), math: !live),
+        ),
+      ));
+      continue;
+    }
+    buf.add(l);
+    i++;
+  }
+  flushText();
+  return out;
+}
+
+// Markdown-таблица: прокрутка вбок, шапка, кнопки «Копировать» и «CSV».
+class MdTable extends StatelessWidget {
+  final List<String> rows;
+  final TextStyle st;
+  final bool live;
+  const MdTable(this.rows, this.st, {this.live = false, super.key});
+
+  @override
+  Widget build(BuildContext c) {
+    final cs = Theme.of(c).colorScheme;
+    final data = rows.map(_cells).toList();
+    final n = data.map((r) => r.length).reduce(math.max);
+    final fg = st.color ?? cs.onSurface;
+    final line = fg.withAlpha(50);
+    String plain(String x) => x.replaceAll('**', '').replaceAll('`', '');
+    Widget cell(String t, bool head) => ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 260),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Text.rich(TextSpan(children: inl(t, head ? st.copyWith(fontWeight: FontWeight.w700, fontSize: 14.5) : st.copyWith(fontSize: 14.5), math: false))),
+          ),
+        );
+    Widget btn(IconData ic, String t, VoidCallback f) => TextButton.icon(
+          onPressed: f,
+          icon: Icon(ic, size: 15),
+          label: Text(t, style: const TextStyle(fontSize: 12)),
+          style: TextButton.styleFrom(foregroundColor: fg, visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
+        );
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.symmetric(vertical: 6),
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(border: Border.all(color: line), borderRadius: BorderRadius.circular(12)),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Table(
+            defaultColumnWidth: const IntrinsicColumnWidth(),
+            border: TableBorder(horizontalInside: BorderSide(color: line), verticalInside: BorderSide(color: line)),
+            children: [
+              for (var r = 0; r < data.length; r++)
+                TableRow(
+                  decoration: BoxDecoration(color: r == 0 ? cs.primary.withAlpha(45) : (r.isEven ? fg.withAlpha(10) : null)),
+                  children: [for (var k = 0; k < n; k++) cell(k < data[r].length ? data[r][k] : '', r == 0)],
+                ),
+            ],
+          ),
+        ),
+        if (!live)
+          Container(
+            color: Colors.black.withAlpha(30),
+            padding: const EdgeInsets.only(left: 12),
+            child: Row(children: [
+              Icon(Icons.table_chart_outlined, size: 15, color: fg.withAlpha(170)),
+              const SizedBox(width: 6),
+              Expanded(child: Text('Таблица · ${data.length - 1} стр.', style: TextStyle(fontSize: 12, color: fg.withAlpha(190)))),
+              btn(Icons.copy_rounded, 'Копировать', () {
+                Clipboard.setData(ClipboardData(text: data.map((r) => r.map(plain).join('\t')).join('\n')));
+                ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content: Text('Таблица скопирована (вставляется в Excel/Таблицы)'), duration: Duration(seconds: 2)));
+              }),
+              btn(Icons.download_rounded, 'CSV', () {
+                final csv = data.map((r) => r.map((x) => '"${plain(x).replaceAll('"', '""')}"').join(',')).join('\r\n');
+                saveAndTell(c, 'table_${DateTime.now().millisecondsSinceEpoch ~/ 1000}.csv', '\uFEFF$csv');
+              }),
+            ]),
+          ),
+      ]),
+    );
+  }
+}
+
+// Картинка по ссылке (в том числе сгенерированная ИИ): загрузка, повтор, просмотр на весь экран.
+class NetImg extends StatefulWidget {
+  final String url, alt;
+  const NetImg(this.url, this.alt, {super.key});
+  @override
+  State<NetImg> createState() => _NetImgState();
+}
+
+class _NetImgState extends State<NetImg> {
+  int retry = 0;
+
+  String get url => retry == 0 ? widget.url : '${widget.url}${widget.url.contains('?') ? '&' : '?'}r=$retry';
+
+  @override
+  Widget build(BuildContext c) {
+    final cs = Theme.of(c).colorScheme;
+    Widget box(Widget child) => Container(
+          width: 300,
+          height: 300,
+          decoration: BoxDecoration(color: cs.surfaceContainerHighest.withAlpha(140), borderRadius: BorderRadius.circular(16)),
+          child: Center(child: child),
+        );
+    if (!widget.url.startsWith('http')) return Text('[${widget.alt}]');
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: GestureDetector(
+        onTap: () => Navigator.push(c, fade(ImgView(url, widget.alt))),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360, maxHeight: 480),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: Image.network(
+              url,
+              key: ValueKey(url),
+              fit: BoxFit.contain,
+              gaplessPlayback: true,
+              loadingBuilder: (_, child, p) => p == null
+                  ? child
+                  : box(Column(mainAxisSize: MainAxisSize.min, children: [
+                      SizedBox(
+                        width: 34,
+                        height: 34,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 3,
+                          value: p.expectedTotalBytes != null && p.expectedTotalBytes! > 0 ? p.cumulativeBytesLoaded / p.expectedTotalBytes! : null,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      const Text('Рисую картинку…'),
+                      if (widget.alt.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+                          child: Text(widget.alt, maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+                        ),
+                    ])),
+              errorBuilder: (_, __, ___) => box(Column(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.broken_image_outlined, size: 34, color: cs.onSurfaceVariant),
+                const SizedBox(height: 8),
+                const Text('Не удалось загрузить картинку'),
+                TextButton.icon(onPressed: () => setState(() => retry++), icon: const Icon(Icons.refresh), label: const Text('Повторить')),
+              ])),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class ImgView extends StatelessWidget {
+  final String url, alt;
+  const ImgView(this.url, this.alt, {super.key});
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(
+          backgroundColor: Colors.black,
+          foregroundColor: Colors.white,
+          title: Text(alt, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 15)),
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.link_rounded),
+              tooltip: 'Копировать ссылку',
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: url));
+                ScaffoldMessenger.of(c).showSnackBar(const SnackBar(content: Text('Ссылка скопирована')));
+              },
+            ),
+            IconButton(icon: const Icon(Icons.download_rounded), tooltip: 'Сохранить', onPressed: () => saveImage(c, url)),
+          ],
+        ),
+        body: Center(
+          child: InteractiveViewer(
+            maxScale: 6,
+            child: Image.network(url, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined, color: Colors.white54, size: 48)),
+          ),
+        ),
+      );
+}
+
+// Сворачиваемый блок «размышлений» модели.
+class ThinkBox extends StatefulWidget {
+  final Msg m;
+  const ThinkBox(this.m, {super.key});
+  @override
+  State<ThinkBox> createState() => _ThinkBoxState();
+}
+
+class _ThinkBoxState extends State<ThinkBox> {
+  bool open = false;
+
+  @override
+  Widget build(BuildContext c) {
+    final m = widget.m;
+    final cs = Theme.of(c).colorScheme;
+    final thinking = m.live && m.text.isEmpty;
+    final show = open || thinking;
+    final secs = (m.thinkMs / 1000).round();
+    final title = thinking ? 'Думает…' : (secs > 0 ? 'Размышлял $secs с' : 'Размышления');
+    var body = m.think.trim();
+    if (thinking && !open && body.length > 600) body = '…${body.substring(body.length - 600)}';
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHighest.withAlpha(90),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: cs.outlineVariant),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: () => setState(() => open = !open),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+            child: Row(children: [
+              Icon(Icons.psychology_outlined, size: 18, color: cs.primary),
+              const SizedBox(width: 8),
+              Expanded(child: Text(title, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant))),
+              if (thinking) SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: cs.primary)),
+              Icon(show ? Icons.expand_less : Icons.expand_more, size: 20, color: cs.onSurfaceVariant),
+            ]),
+          ),
+        ),
+        AnimatedSize(
+          duration: const Duration(milliseconds: 200),
+          alignment: Alignment.topCenter,
+          child: show && body.isNotEmpty
+              ? Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                  child: SelectableText(body, style: TextStyle(fontSize: 13, height: 1.35, fontStyle: FontStyle.italic, color: cs.onSurfaceVariant)),
+                )
+              : const SizedBox(width: double.infinity),
+        ),
+      ]),
+    );
+  }
 }
 
 Widget thumb(Att a, {double size = 100}) {
@@ -422,9 +728,27 @@ class ChatRec {
   ChatRec(this.id, this.title, this.prov, this.model, this.ts, this.msgs, {this.named = false, this.pinned = false});
   Map<String, dynamic> toJson() => {
         'id': id, 't': title, 'p': prov, 'm': model, 'ts': ts, 'n': named, 'pin': pinned,
-        'msgs': [for (final m in msgs) {'r': m.role, 'c': _saved(m), 'mo': m.model, 'pv': m.prov, 'tm': m.ts}],
+        'msgs': [
+          for (final m in msgs) {'r': m.role, 'c': _saved(m), 'mo': m.model, 'pv': m.prov, 'tm': m.ts, if (m.think.isNotEmpty) 'th': m.think, if (m.thinkMs > 0) 'thm': m.thinkMs}
+        ],
       };
-  static ChatRec fromJson(Map j) => ChatRec(j['id'], j['t'], j['p'], j['m'], j['ts'], [for (final m in j['msgs']) Msg(m['r'], m['c'])..model = '${m['mo'] ?? ''}'..prov = '${m['pv'] ?? ''}'..ts = (m['tm'] is int ? m['tm'] as int : 0)], named: j['n'] == true, pinned: j['pin'] == true);
+  static ChatRec fromJson(Map j) => ChatRec(
+      j['id'],
+      j['t'],
+      j['p'],
+      j['m'],
+      j['ts'],
+      [
+        for (final m in j['msgs'])
+          Msg(m['r'], m['c'])
+            ..model = '${m['mo'] ?? ''}'
+            ..prov = '${m['pv'] ?? ''}'
+            ..ts = (m['tm'] is int ? m['tm'] as int : 0)
+            ..think = '${m['th'] ?? ''}'
+            ..thinkMs = (m['thm'] is int ? m['thm'] as int : 0)
+      ],
+      named: j['n'] == true,
+      pinned: j['pin'] == true);
 }
 
 class Chat extends StatefulWidget {

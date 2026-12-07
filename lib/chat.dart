@@ -5,12 +5,15 @@ class _ChatState extends State<Chat> {
   final chats = <ChatRec>[];
   final sk = GlobalKey<ScaffoldState>();
   String chatId = DateTime.now().microsecondsSinceEpoch.toString();
-  StreamSubscription<String>? _sub;
+  StreamSubscription<Chunk>? _sub;
   Completer<void>? _fin;
   String _pending = '';
   bool _stopped = false;
   String chatQ = '';
   bool cWeb = false, cUrl = false, cWiki = false, cTime = false;
+  bool cDraw = false; // режим «Рисование»: сообщение превращается в картинку
+  int drawAspect = 0; // 0 квадрат, 1 вертикаль, 2 горизонталь
+  static const aspects = [(1024, 1024, 'Квадрат'), (768, 1344, 'Вертикаль'), (1344, 768, 'Горизонталь')];
   final atts = <Att>[];
   final ctl = TextEditingController();
   final scroll = ScrollController();
@@ -42,6 +45,13 @@ class _ChatState extends State<Chat> {
   void initState() {
     super.initState();
     ctl.addListener(() => setState(() {}));
+    _voiceCh.setMethodCallHandler((call) async {
+      if (call.method == 'ttsDone') {
+        speaking.value = null;
+        if (call.arguments is String && mounted) snack('${call.arguments}');
+      }
+      return null;
+    });
     load();
   }
 
@@ -77,6 +87,11 @@ class _ChatState extends State<Chat> {
     cUrl = sp.getBool('c_url') ?? false;
     cWiki = sp.getBool('c_wiki') ?? false;
     cTime = sp.getBool('c_time') ?? false;
+    cDraw = sp.getBool('c_draw') ?? false;
+    final ar = sp.getInt('draw_ar') ?? 0;
+    drawAspect = ar >= 0 && ar < aspects.length ? ar : 0;
+    showThink = sp.getBool('think') ?? true;
+    voiceMode = sp.getBool('voice') ?? false;
     try {
       final raw = sp.getString('chats');
       if (raw != null) chats.addAll([for (final j in jsonDecode(raw)) ChatRec.fromJson(j)]);
@@ -197,6 +212,8 @@ class _ChatState extends State<Chat> {
     sp.setBool('c_url', cUrl);
     sp.setBool('c_wiki', cWiki);
     sp.setBool('c_time', cTime);
+    sp.setBool('c_draw', cDraw);
+    sp.setInt('draw_ar', drawAspect);
   }
 
   Future<String> gatherExtra(String t) async {
@@ -234,6 +251,7 @@ class _ChatState extends State<Chat> {
           ),
         );
     final kids = <Widget>[
+      if (cDraw) chip(Icons.brush_rounded, 'Рисование · ${aspects[drawAspect].$3}', () { setState(() => cDraw = false); saveConn(); }),
       if (cWeb && cur.gemini) chip(Icons.travel_explore, 'Поиск Google', () { setState(() => cWeb = false); saveConn(); }),
       if (cUrl) chip(Icons.link_rounded, 'Ссылки', () { setState(() => cUrl = false); saveConn(); }),
       if (cWiki) chip(Icons.menu_book_outlined, 'Википедия', () { setState(() => cWiki = false); saveConn(); }),
@@ -294,6 +312,34 @@ class _ChatState extends State<Chat> {
                 const Divider(height: 28),
                 Padding(
                   padding: const EdgeInsets.only(left: 12, bottom: 4),
+                  child: Text('Создание', style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                ),
+                sw(Icons.brush_rounded, 'Рисование', 'Сообщение превратится в картинку (бесплатно, без ключа)', cDraw, (x) => cDraw = x),
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 200),
+                  child: !cDraw
+                      ? const SizedBox(width: double.infinity)
+                      : Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                          child: SizedBox(
+                            width: double.infinity,
+                            child: SegmentedButton<int>(
+                              showSelectedIcon: false,
+                              segments: [for (var i = 0; i < aspects.length; i++) ButtonSegment(value: i, label: Text(aspects[i].$3, style: const TextStyle(fontSize: 12)))],
+                              selected: {drawAspect},
+                              onSelectionChanged: (v) {
+                                drawAspect = v.first;
+                                set(() {});
+                                setState(() {});
+                                saveConn();
+                              },
+                            ),
+                          ),
+                        ),
+                ),
+                const Divider(height: 28),
+                Padding(
+                  padding: const EdgeInsets.only(left: 12, bottom: 4),
                   child: Text('Коннекторы', style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
                 ),
                 sw(Icons.travel_explore, 'Поиск Google', cur.gemini ? 'Gemini ищет свежие данные в интернете' : 'Работает только с Gemini', cWeb, (x) => cWeb = x, enabled: cur.gemini),
@@ -309,6 +355,8 @@ class _ChatState extends State<Chat> {
   Future<void> send() async {
     var t = ctl.text.trim();
     if ((t.isEmpty && atts.isEmpty) || busy) return;
+    stopSpeak();
+    if (cDraw && t.isNotEmpty) return drawImage(t);
     if (cur.key.isEmpty && !cur.custom) {
       await settings();
       if (cur.key.isEmpty) return;
@@ -333,10 +381,113 @@ class _ChatState extends State<Chat> {
     await _run();
   }
 
+  // Режим «Рисование»: текущий ИИ (если есть ключ) переводит просьбу в английский промпт, картинку рисует Pollinations.
+  Future<void> drawImage(String t) async {
+    HapticFeedback.lightImpact();
+    ctl.clear();
+    final myId = chatId;
+    final reply = Msg('assistant', '')
+      ..live = true
+      ..model = 'Рисование · Flux'
+      ..prov = cur.id
+      ..ts = DateTime.now().millisecondsSinceEpoch;
+    setState(() {
+      hist.add(Msg('user', '🎨 $t'));
+      hist.add(reply);
+      busy = true;
+    });
+    _follow = true;
+    toBottom();
+    var prompt = t;
+    if (cur.key.isNotEmpty || cur.custom) {
+      try {
+        webSearch = false;
+        final en = await askOnce(
+          cur,
+          'You write prompts for an image generator. Turn the user request into one vivid, detailed English prompt (subject, style, lighting, composition). Reply with the prompt only, no quotes, no explanations.',
+          t,
+        ).timeout(const Duration(seconds: 25));
+        if (en.isNotEmpty && en.length < 1500) prompt = en.replaceAll(RegExp(r'^["«]+|["»]+$'), '');
+      } catch (_) {}
+    }
+    final a = aspects[drawAspect];
+    final alt = t.replaceAll(RegExp(r'[\[\]\n]'), ' ');
+    reply
+      ..text = '![$alt](${imgUrl(prompt, w: a.$1, h: a.$2)})'
+      ..live = false;
+    if (chatId == myId) saveChat();
+    if (mounted) setState(() => busy = false);
+    toBottom();
+  }
+
+  Future<void> voiceInput() async {
+    if (busy) return;
+    stopSpeak();
+    try {
+      final r = await _voiceCh.invokeMethod<String>('listen');
+      if (r == null || r.trim().isEmpty || !mounted) return;
+      final old = ctl.text.trimRight();
+      ctl.text = old.isEmpty ? r.trim() : '$old ${r.trim()}';
+      ctl.selection = TextSelection.collapsed(offset: ctl.text.length);
+      if (voiceMode) send();
+    } on PlatformException catch (e) {
+      snack(e.message ?? 'Голосовой ввод недоступен');
+    } catch (_) {
+      snack('Голосовой ввод недоступен на этом устройстве');
+    }
+  }
+
+  void msgMenu(int i) {
+    final m = hist[i];
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const SizedBox(height: 8),
+          ListTile(
+            leading: const Icon(Icons.copy_rounded),
+            title: const Text('Копировать'),
+            onTap: () {
+              Navigator.pop(ctx);
+              Clipboard.setData(ClipboardData(text: m.text));
+              snack('Скопировано');
+            },
+          ),
+          if (!busy)
+            ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('Изменить и отправить заново'),
+              subtitle: const Text('Ответы после этого сообщения удалятся', style: TextStyle(fontSize: 12)),
+              onTap: () {
+                Navigator.pop(ctx);
+                stopSpeak();
+                setState(() {
+                  ctl.text = m.text.startsWith('🎨 ') ? m.text.substring(3) : m.text;
+                  ctl.selection = TextSelection.collapsed(offset: ctl.text.length);
+                  atts
+                    ..clear()
+                    ..addAll(m.atts);
+                  hist.removeRange(i, hist.length);
+                });
+                saveChat();
+              },
+            ),
+          const SizedBox(height: 8),
+        ]),
+      ),
+    );
+  }
+
   Future<void> regen() async {
     if (busy || hist.isEmpty) return;
+    stopSpeak();
     if (hist.last.role == 'assistant') setState(() => hist.removeLast());
     if (hist.isEmpty || hist.last.role != 'user') return;
+    if (hist.last.text.startsWith('🎨 ')) {
+      final t = hist.removeLast().text.substring(3);
+      return drawImage(t);
+    }
     await _run();
   }
 
@@ -410,8 +561,29 @@ class _ChatState extends State<Chat> {
     }
 
     WidgetsBinding.instance.scheduleFrameCallback(frame);
+    final started = DateTime.now();
+    var gotText = false;
     _sub = askStream(cur, ctx).listen(
-      (d) => _pending += d,
+      (d) {
+        if (d.think) {
+          if (gotText) return; // поздние «мысли» после ответа не показываем
+          reply.think += d.t;
+          liveTick.value++;
+          if (_follow) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (_follow && scroll.hasClients) scroll.jumpTo(scroll.position.maxScrollExtent);
+            });
+          }
+          return;
+        }
+        if (!gotText) {
+          gotText = true;
+          if (reply.think.isNotEmpty) reply.thinkMs = DateTime.now().difference(started).inMilliseconds;
+          // Ответ начался: блок размышлений сворачивается.
+          liveTick.value++;
+        }
+        _pending += d.t;
+      },
       onError: (e) {
         error = e;
         if (!fin.isCompleted) fin.complete();
@@ -426,11 +598,14 @@ class _ChatState extends State<Chat> {
     await drained.future;
     alive = false;
     reply.live = false;
+    if (reply.think.isNotEmpty && reply.thinkMs == 0) reply.thinkMs = DateTime.now().difference(started).inMilliseconds;
+    reply.text = reply.text.trimLeft();
     if (error != null) reply.text += '${reply.text.isEmpty ? '' : '\n\n'}Ошибка: $error';
     if (reply.text.isEmpty) reply.text = _stopped ? '(остановлено)' : '(пустой ответ)';
     if (chatId == myId) saveChat();
     if (mounted) setState(() => busy = false);
     if (_follow) toBottom();
+    if (voiceMode && error == null && !_stopped && mounted) speak(reply);
   }
 
   List<ChatRec> get shownChats {
@@ -548,6 +723,19 @@ class _ChatState extends State<Chat> {
     }
     Clipboard.setData(ClipboardData(text: b.toString().trim()));
     snack('Весь чат скопирован');
+  }
+
+  String chatMd() {
+    final b = StringBuffer();
+    final title = chats.firstWhere((c) => c.id == chatId, orElse: () => ChatRec('', 'Чат', '', '', 0, [])).title;
+    b.writeln('# $title\n');
+    for (final m in hist) {
+      b.writeln(m.role == 'user' ? '### 🧑 Вы' : '### 🤖 ${m.model.isEmpty ? 'ИИ' : m.model}');
+      b.writeln();
+      b.writeln(m.text);
+      b.writeln();
+    }
+    return b.toString().trim();
   }
 
   Future<void> renameChat(ChatRec r) async {
@@ -727,6 +915,29 @@ class _ChatState extends State<Chat> {
                   set(() {});
                 },
               ),
+              SwitchListTile(
+                secondary: const Icon(Icons.psychology_outlined),
+                title: const Text('Показывать размышления'),
+                subtitle: const Text('Ход мыслей у моделей, которые умеют думать (Gemini, DeepSeek, Qwen и др.)', style: TextStyle(fontSize: 12)),
+                value: showThink,
+                onChanged: (v) async {
+                  set(() => showThink = v);
+                  (await SharedPreferences.getInstance()).setBool('think', v);
+                },
+              ),
+            ]),
+            _sec(ctx, 'Голос', [
+              SwitchListTile(
+                secondary: const Icon(Icons.record_voice_over_outlined),
+                title: const Text('Голосовой режим'),
+                subtitle: const Text('Сказанное в микрофон сразу отправляется, а ответ читается вслух', style: TextStyle(fontSize: 12)),
+                value: voiceMode,
+                onChanged: (v) async {
+                  set(() => voiceMode = v);
+                  if (!v) stopSpeak();
+                  (await SharedPreferences.getInstance()).setBool('voice', v);
+                },
+              ),
             ]),
             _sec(ctx, 'Чаты', [
               ListTile(
@@ -734,6 +945,13 @@ class _ChatState extends State<Chat> {
                 title: const Text('Скопировать текущий чат'),
                 enabled: hist.isNotEmpty,
                 onTap: copyChat,
+              ),
+              ListTile(
+                leading: const Icon(Icons.save_alt_rounded),
+                title: const Text('Сохранить чат в файл'),
+                subtitle: const Text('Markdown (.md) в Загрузки/FreeAI', style: TextStyle(fontSize: 12)),
+                enabled: hist.isNotEmpty,
+                onTap: () => saveAndTell(ctx, 'chat_${DateTime.now().millisecondsSinceEpoch ~/ 1000}.md', chatMd()),
               ),
               ListTile(
                 leading: Icon(Icons.delete_sweep_outlined, color: cs0(ctx).error),
@@ -1021,7 +1239,7 @@ class _ChatState extends State<Chat> {
     ]);
   }
 
-  Widget bubble(BuildContext c, bool u, Widget child, {String? copy, VoidCallback? regen, Msg? msg}) {
+  Widget bubble(BuildContext c, bool u, Widget child, {String? copy, VoidCallback? regen, Msg? msg, VoidCallback? more}) {
     final cs = Theme.of(c).colorScheme;
     Widget iact(IconData i, String tip, VoidCallback f) => Tooltip(
           message: tip,
@@ -1046,12 +1264,19 @@ class _ChatState extends State<Chat> {
                 snack('Скопировано');
               }),
               iact(Icons.download_rounded, 'Сохранить как файл', () => saveAndTell(c, 'free_ai_${DateTime.now().millisecondsSinceEpoch ~/ 1000}.md', copy)),
+              if (msg case final mm?)
+                ValueListenableBuilder<Msg?>(
+                  valueListenable: speaking,
+                  builder: (_, s, __) => s == mm
+                      ? iact(Icons.stop_circle_outlined, 'Остановить чтение', stopSpeak)
+                      : iact(Icons.volume_up_outlined, 'Прочитать вслух', () => speak(mm)),
+                ),
               if (regen != null) iact(Icons.refresh_rounded, 'Повторить', regen),
             ]),
         ]),
       );
     }
-    return Container(
+    final bub = Container(
       margin: const EdgeInsets.symmetric(vertical: 6),
       constraints: BoxConstraints(maxWidth: MediaQuery.of(c).size.width * .84),
       child: Container(
@@ -1069,6 +1294,11 @@ class _ChatState extends State<Chat> {
         child: child,
       ),
     );
+    if (more == null) return bub;
+    return Column(crossAxisAlignment: CrossAxisAlignment.end, mainAxisSize: MainAxisSize.min, children: [
+      bub,
+      Transform.translate(offset: const Offset(0, -4), child: iact(Icons.more_horiz_rounded, 'Копировать / изменить', more)),
+    ]);
   }
 
   Widget msgs(BuildContext c) => NotificationListener<ScrollNotification>(
@@ -1081,18 +1311,22 @@ class _ChatState extends State<Chat> {
         itemBuilder: (_, i) {
           final m = hist[i];
           final u = m.role == 'user';
+          Widget ai() => Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                if (showThink && m.think.isNotEmpty) ThinkBox(m, key: ObjectKey(m)),
+                if (m.text.isNotEmpty)
+                  md(m.text, Theme.of(c).colorScheme.onSurface, live: m.live)
+                else if (!(showThink && m.think.isNotEmpty))
+                  const TypingDots(),
+              ]);
           final content = u
               ? Column(crossAxisAlignment: CrossAxisAlignment.end, mainAxisSize: MainAxisSize.min, children: [
                   if (m.atts.isNotEmpty) Padding(padding: const EdgeInsets.only(bottom: 8), child: Wrap(spacing: 6, runSpacing: 6, children: m.atts.map((a) => thumb(a)).toList())),
                   md(m.text, onBrand),
                 ])
-              : (m.live
-                  ? ValueListenableBuilder<int>(
-                      valueListenable: liveTick,
-                      builder: (_, __, ___) => m.text.isEmpty ? const TypingDots() : md(m.text, Theme.of(c).colorScheme.onSurface, live: true),
-                    )
-                  : (m.text.isEmpty ? const TypingDots() : md(m.text, Theme.of(c).colorScheme.onSurface)));
-          return pop(Align(alignment: u ? Alignment.centerRight : Alignment.centerLeft, child: bubble(c, u, content, copy: (u || m.live || m.text.isEmpty) ? null : m.text, regen: (!u && !busy && i == hist.length - 1) ? regen : null, msg: m)));
+              : (m.live ? ValueListenableBuilder<int>(valueListenable: liveTick, builder: (_, __, ___) => ai()) : ai());
+          final b = bubble(c, u, content,
+              copy: (u || m.live || m.text.isEmpty) ? null : m.text, regen: (!u && !busy && i == hist.length - 1) ? regen : null, msg: m, more: u ? () => msgMenu(i) : null);
+          return pop(Align(alignment: u ? Alignment.centerRight : Alignment.centerLeft, child: b));
         },
       ));
 
@@ -1147,9 +1381,14 @@ class _ChatState extends State<Chat> {
                 minLines: 1,
                 maxLines: 6,
                 textCapitalization: TextCapitalization.sentences,
-                decoration: const InputDecoration(hintText: 'Спросите что угодно…', border: InputBorder.none),
+                decoration: InputDecoration(hintText: cDraw ? 'Опишите картинку…' : 'Спросите что угодно…', border: InputBorder.none),
               ),
             ),
+            if (!busy)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: IconButton(icon: Icon(Icons.mic_none_rounded, color: cs.onSurfaceVariant), tooltip: 'Голосовой ввод', onPressed: voiceInput),
+              ),
             AnimatedContainer(
               duration: const Duration(milliseconds: 250),
               curve: Curves.easeOut,
@@ -1163,7 +1402,7 @@ class _ChatState extends State<Chat> {
                   duration: const Duration(milliseconds: 200),
                   child: busy
                       ? Icon(Icons.stop_rounded, key: ValueKey('b'), color: onBrand)
-                      : Icon(Icons.arrow_upward_rounded, key: ValueKey('s'), color: has ? onBrand : cs.onSurfaceVariant),
+                      : Icon(cDraw ? Icons.brush_rounded : Icons.arrow_upward_rounded, key: ValueKey(cDraw ? 'd' : 's'), color: has ? onBrand : cs.onSurfaceVariant),
                 ),
               ),
             ),
