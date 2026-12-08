@@ -2,6 +2,8 @@ name: Build APK
 on:
   workflow_dispatch:
   push:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -22,6 +24,9 @@ jobs:
         run: |
           sed -i 's#android:label="[^"]*"#android:label="Free AI"#' android/app/src/main/AndroidManifest.xml
           sed -i 's#<application#<application android:usesCleartextTraffic="true"#' android/app/src/main/AndroidManifest.xml
+      - name: Voice (text-to-speech and speech recognition visibility)
+        run: |
+          sed -i 's#</manifest>#    <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent><intent><action android:name="android.speech.RecognitionService"/></intent><intent><action android:name="android.speech.action.RECOGNIZE_SPEECH"/></intent></queries>\n</manifest>#' android/app/src/main/AndroidManifest.xml
       - name: Disable lint (it crashes the release build)
         run: |
           if [ -f android/app/build.gradle.kts ]; then
@@ -33,7 +38,7 @@ jobs:
         run: |
           mkdir -p ~/.android
           base64 -d debug.keystore.b64 > ~/.android/debug.keystore
-      - name: Max refresh rate and file saving (MainActivity)
+      - name: Max refresh rate, file saving and voice (MainActivity)
         run: |
           f=$(find android/app/src/main -name 'MainActivity.kt' | head -1)
           [ -n "$f" ] || exit 0
@@ -42,25 +47,119 @@ jobs:
           package $pkg
 
           import android.content.ContentValues
+          import android.content.Intent
           import android.os.Build
           import android.os.Bundle
           import android.os.Environment
           import android.provider.MediaStore
+          import android.speech.RecognizerIntent
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
+          import java.util.Locale
 
           class MainActivity : FlutterActivity() {
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var ttsQueue: String? = null
+              private var voice: MethodChannel? = null
+              private var listenResult: MethodChannel.Result? = null
+
+              private fun ttsDone(msg: String?) {
+                  runOnUiThread { voice?.invokeMethod("ttsDone", msg) }
+              }
+
+              private fun speakNow(text: String) {
+                  val t = tts ?: return
+                  val ru = Regex("[А-Яа-яЁё]").containsMatchIn(text)
+                  t.language = if (ru) Locale("ru", "RU") else Locale.US
+                  val parts = text.chunked(3500)
+                  if (parts.isEmpty()) {
+                      ttsDone(null)
+                      return
+                  }
+                  for ((i, p) in parts.withIndex()) {
+                      val id = if (i == parts.size - 1) "end" else "part" + i
+                      t.speak(p, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, id)
+                  }
+              }
+
+              private fun startTts(text: String) {
+                  ttsQueue = text
+                  if (tts != null) {
+                      if (ttsReady) {
+                          ttsQueue = null
+                          speakNow(text)
+                      }
+                      return
+                  }
+                  tts = TextToSpeech(this) { st ->
+                      ttsReady = st == TextToSpeech.SUCCESS
+                      if (ttsReady) {
+                          tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                              override fun onStart(utteranceId: String?) {}
+                              override fun onDone(utteranceId: String?) {
+                                  if (utteranceId == "end") ttsDone(null)
+                              }
+                              override fun onError(utteranceId: String?) {
+                                  ttsDone(null)
+                              }
+                          })
+                          val q = ttsQueue
+                          ttsQueue = null
+                          if (q != null) speakNow(q)
+                      } else {
+                          tts = null
+                          ttsQueue = null
+                          ttsDone("Нет синтезатора речи. Установите «Синтезатор речи Google» из Play Маркета.")
+                      }
+                  }
+              }
+
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
+                  val vc = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "freeai/voice")
+                  voice = vc
+                  vc.setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "speak" -> {
+                              startTts(call.argument<String>("text") ?: "")
+                              result.success(null)
+                          }
+                          "stop" -> {
+                              ttsQueue = null
+                              tts?.stop()
+                              result.success(null)
+                          }
+                          "listen" -> {
+                              listenResult?.success(null)
+                              listenResult = null
+                              val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                              i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                              i.putExtra(RecognizerIntent.EXTRA_PROMPT, "Говорите…")
+                              try {
+                                  listenResult = result
+                                  startActivityForResult(i, 4242)
+                              } catch (e: Throwable) {
+                                  listenResult = null
+                                  result.error("none", "Нет распознавания речи. Установите приложение Google.", null)
+                              }
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
                   MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "freeai/files").setMethodCallHandler { call, result ->
                       if (call.method == "save") {
                           try {
                               val name = call.argument<String>("name") ?: "file.txt"
                               val data = call.argument<ByteArray>("data") ?: ByteArray(0)
+                              val mime = call.argument<String>("mime")
                               if (Build.VERSION.SDK_INT >= 29) {
                                   val values = ContentValues()
                                   values.put(MediaStore.Downloads.DISPLAY_NAME, name)
+                                  if (mime != null) values.put(MediaStore.Downloads.MIME_TYPE, mime)
                                   values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FreeAI")
                                   val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                                   if (uri == null) {
@@ -102,6 +201,22 @@ jobs:
                   } catch (e: Throwable) {
                   }
               }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 4242) {
+                      val r = listenResult
+                      listenResult = null
+                      val list = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                      r?.success(if (resultCode == RESULT_OK && list != null && list.isNotEmpty()) list[0] else null)
+                  }
+              }
+
+              override fun onDestroy() {
+                  tts?.shutdown()
+                  tts = null
+                  super.onDestroy()
+              }
           }
           EOF
       - run: flutter pub get
@@ -110,3 +225,9 @@ jobs:
         with:
           name: app-release
           path: build/app/outputs/flutter-apk/app-release.apk
+      - name: Publish APK as a release (direct download, no zip)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk FreeAI.apk
+          gh release create "build-${{ github.run_number }}" FreeAI.apk --target "${{ github.sha }}" --title "Free AI #${{ github.run_number }}" --notes "Сборка номер ${{ github.run_number }}. Скачайте FreeAI.apk и установите поверх старой версии."
