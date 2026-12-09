@@ -39,12 +39,39 @@ final provs = <Prov>[
   Prov('mistral', 'Mistral', 'https://api.mistral.ai/v1/chat/completions', 'mistral-small-latest', 'console.mistral.ai/api-keys'),
   Prov('openrouter', 'OpenRouter (free)', 'https://openrouter.ai/api/v1/chat/completions', 'meta-llama/llama-3.3-70b-instruct:free', 'openrouter.ai/keys'),
   Prov('cerebras', 'Cerebras', 'https://api.cerebras.ai/v1/chat/completions', 'llama3.1-8b', 'cloud.cerebras.ai'),
+  Prov('pollinations', 'Pollinations (+ картинки)', 'https://gen.pollinations.ai/v1/chat/completions', 'openai/gpt-5.4-nano', 'enter.pollinations.ai/keys'),
 ];
+
+// Ключ Pollinations нужен для генерации картинок (бесплатный, ключ вида sk_...).
+String polKey() => provs.firstWhere((p) => p.id == 'pollinations', orElse: () => provs.first).key;
+
+bool isPolImg(String u) => u.contains('pollinations.ai/prompt/') || u.contains('gen.pollinations.ai/image/');
+
+// ИИ пишет ссылку старого вида image.pollinations.ai/prompt/... — превращаем её в запрос к новому API с ключом.
+// Ключ в текст чата не попадает: подставляется только при показе.
+String fixImgUrl(String u) {
+  final uri = Uri.tryParse(u);
+  if (uri == null || !isPolImg(u)) return u;
+  final seg = uri.pathSegments;
+  final i = seg.indexOf(uri.host.startsWith('gen.') ? 'image' : 'prompt');
+  if (i < 0 || i + 1 >= seg.length) return u;
+  final prompt = seg.sublist(i + 1).join('/');
+  final q = <String, String>{'model': 'zimage'};
+  for (final k in ['width', 'height', 'seed']) {
+    final v = int.tryParse(uri.queryParameters[k] ?? '');
+    if (v != null) q[k] = '${k == 'seed' ? v : v.clamp(256, 1536)}';
+  }
+  final key = polKey();
+  if (key.isNotEmpty) q['key'] = key;
+  return Uri(scheme: 'https', host: 'gen.pollinations.ai', pathSegments: ['image', prompt], queryParameters: q).toString();
+}
 
 final themeMode = ValueNotifier<ThemeMode>(ThemeMode.system);
 int typeSpeed = 1; // фиксированная небольшая скорость печати (1 медленно ... 4 мгновенно)
 String sysPrompt = '';
 bool webSearch = false;
+bool showThink = true; // показывать «размышления» моделей
+bool voiceMode = false; // голосовой режим: сказанное сразу отправляется, ответ читается вслух
 
 class Att {
   final String name, mime, kind;
@@ -59,8 +86,55 @@ class Msg {
   String extra = '';
   String prov = '', model = '';
   int ts = 0;
+  String think = ''; // размышления модели (не отправляются обратно в ИИ)
+  int thinkMs = 0;
   final List<Att> atts;
   Msg(this.role, this.text, [this.atts = const []]);
+}
+
+// Кусок потокового ответа: обычный текст или «размышления».
+class Chunk {
+  final String t;
+  final bool think;
+  const Chunk(this.t, {this.think = false});
+}
+
+// Вырезает <think>...</think> из потока (DeepSeek, Qwen и др.), даже если теги порезаны на части.
+class ThinkParser {
+  bool inThink = false;
+  String buf = '';
+
+  List<Chunk> feed(String s) {
+    buf += s;
+    final out = <Chunk>[];
+    while (buf.isNotEmpty) {
+      final tag = inThink ? '</think>' : '<think>';
+      final i = buf.indexOf(tag);
+      if (i >= 0) {
+        if (i > 0) out.add(Chunk(buf.substring(0, i), think: inThink));
+        buf = buf.substring(i + tag.length);
+        inThink = !inThink;
+        continue;
+      }
+      var keep = 0;
+      for (var k = math.min(tag.length - 1, buf.length); k > 0; k--) {
+        if (tag.startsWith(buf.substring(buf.length - k))) {
+          keep = k;
+          break;
+        }
+      }
+      if (buf.length > keep) out.add(Chunk(buf.substring(0, buf.length - keep), think: inThink));
+      buf = buf.substring(buf.length - keep);
+      break;
+    }
+    return out;
+  }
+
+  List<Chunk> flush() {
+    final o = buf.isEmpty ? <Chunk>[] : [Chunk(buf, think: inThink)];
+    buf = '';
+    return o;
+  }
 }
 
 String mimeOf(String n) {
@@ -151,8 +225,9 @@ Future<String> wikiSearch(String q) async {
   return b.toString();
 }
 
-http.Request _req(Prov p, List<Msg> h) {
+http.Request _req(Prov p, List<Msg> h, {bool think = true, String? sys}) {
   final head = {'Content-Type': 'application/json'};
+  final system = sys ?? sysEff();
   final last = h.length - 1;
   late Uri uri;
   late Map<String, dynamic> body;
@@ -172,8 +247,13 @@ http.Request _req(Prov p, List<Msg> h) {
     ];
     uri = Uri.parse('${p.url}/${p.model}:streamGenerateContent?alt=sse');
     body = {'contents': contents};
-    body['systemInstruction'] = {'parts': [{'text': sysEff()}]};
-    if (webSearch) body['tools'] = [{'google_search': {}}];
+    body['systemInstruction'] = {'parts': [{'text': system}]};
+    if (webSearch && sys == null) body['tools'] = [{'google_search': {}}];
+    if (think && showThink) {
+      body['generationConfig'] = {
+        'thinkingConfig': {'includeThoughts': true}
+      };
+    }
   } else {
     head['Authorization'] = 'Bearer ${p.key}';
     final msgs = [
@@ -189,7 +269,7 @@ http.Request _req(Prov p, List<Msg> h) {
               : _txt(h[i], i == last)
         }
     ];
-    msgs.insert(0, {'role': 'system', 'content': sysEff()});
+    msgs.insert(0, {'role': 'system', 'content': system});
     uri = Uri.parse(p.url);
     body = {'model': p.model, 'messages': msgs, 'stream': true};
   }
@@ -198,47 +278,65 @@ http.Request _req(Prov p, List<Msg> h) {
     ..body = jsonEncode(body);
 }
 
-// Потоковый ответ: куски текста приходят по мере генерации.
-Stream<String> askStream(Prov p, List<Msg> h) async* {
+String _errMsg(String b) {
+  try {
+    final j = jsonDecode(b);
+    final e = j is List ? j[0]['error'] : j['error'];
+    if (e is Map) return '${e['message']}';
+  } catch (_) {}
+  return b;
+}
+
+// Потоковый ответ: куски текста и «размышлений» приходят по мере генерации.
+Stream<Chunk> askStream(Prov p, List<Msg> h, {String? sys}) async* {
   final client = http.Client();
   try {
-    final res = await client.send(_req(p, h));
-    if (res.statusCode != 200) {
+    var res = await client.send(_req(p, h, sys: sys));
+    // Модели без режима размышлений ругаются на thinkingConfig: повторяем без него.
+    if (res.statusCode == 400 && p.gemini) {
       final b = await res.stream.bytesToString();
-      var m = b;
-      try {
-        final j = jsonDecode(b);
-        final e = j is List ? j[0]['error'] : j['error'];
-        if (e is Map) m = '${e['message']}';
-      } catch (_) {}
-      throw m;
+      if (!b.toLowerCase().contains('think')) throw _errMsg(b);
+      res = await client.send(_req(p, h, think: false, sys: sys));
     }
+    if (res.statusCode != 200) throw _errMsg(await res.stream.bytesToString());
+    final tp = ThinkParser();
     final lines = res.stream.transform(utf8.decoder).transform(const LineSplitter());
     await for (final line in lines) {
       if (!line.startsWith('data:')) continue;
       final d = line.substring(5).trim();
       if (d.isEmpty || d == '[DONE]') continue;
+      final out = <Chunk>[];
       try {
         final j = jsonDecode(d);
-        String t = '';
         if (p.gemini) {
           final parts = j['candidates']?[0]?['content']?['parts'];
           if (parts is List) {
             for (final x in parts) {
-              if (x['thought'] != true && x['text'] is String) t += x['text'];
+              if (x['text'] is String && (x['text'] as String).isNotEmpty) out.add(Chunk(x['text'], think: x['thought'] == true));
             }
           }
         } else {
-          final c = j['choices']?[0]?['delta']?['content'];
-          if (c is String) t = c;
+          final delta = j['choices']?[0]?['delta'];
+          if (delta is Map) {
+            final r = delta['reasoning_content'] ?? delta['reasoning'];
+            if (r is String && r.isNotEmpty) out.add(Chunk(r, think: true));
+            final c = delta['content'];
+            if (c is String && c.isNotEmpty) out.addAll(tp.feed(c));
+          }
         }
-        if (t.isNotEmpty) yield t;
       } catch (_) {}
+      for (final c in out) {
+        yield c;
+      }
+    }
+    for (final c in tp.flush()) {
+      yield c;
     }
   } finally {
     client.close();
   }
 }
+
 
 class MInfo {
   final String id;
@@ -426,7 +524,63 @@ const _fileCh = MethodChannel('freeai/files');
 const fileHint =
     'Если пользователь просит файл, скрипт или большой фрагмент кода, выдавай его отдельным блоком кода и после названия языка пиши имя файла, например ```python main.py. Приложение покажет под блоком кнопки «Копировать» и «Файл» (сохранение в Загрузки). Не пиши, что не умеешь отправлять файлы: просто оформи содержимое файла таким блоком.';
 
-String sysEff() => sysPrompt.isEmpty ? fileHint : '$sysPrompt\n\n$fileHint';
+const richHint =
+    'Табличные данные (сравнения, расписания, списки с параметрами) оформляй markdown-таблицей: приложение покажет настоящую таблицу с кнопками «Копировать» и «CSV». '
+    'Если пользователь просит нарисовать, сгенерировать или показать картинку, вставь её в ответ так: ![краткое описание](https://image.pollinations.ai/prompt/ПОДРОБНЫЙ%20ПРОМПТ%20НА%20АНГЛИЙСКОМ?width=1024&height=1024&seed=СЛУЧАЙНОЕ_ЧИСЛО) '
+    '(пробелы в промпте заменяй на %20, seed — любое число до 9 цифр, для вертикальной картинки width=768&height=1344). Приложение само загрузит и покажет картинку. Не говори, что не умеешь рисовать.';
+
+String sysEff() => sysPrompt.isEmpty ? '$fileHint\n\n$richHint' : '$sysPrompt\n\n$fileHint\n\n$richHint';
+
+Future<void> saveImage(BuildContext ctx, String url) async {
+  final m = ScaffoldMessenger.of(ctx);
+  m.showSnackBar(const SnackBar(content: Text('Сохраняю картинку…'), duration: Duration(seconds: 1)));
+  try {
+    final r = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 90));
+    if (r.statusCode != 200) throw 'HTTP ${r.statusCode}';
+    final ct = (r.headers['content-type'] ?? 'image/jpeg').split(';').first.trim();
+    final ext = ct.contains('png') ? 'png' : ct.contains('webp') ? 'webp' : 'jpg';
+    final name = 'free_ai_${DateTime.now().millisecondsSinceEpoch ~/ 1000}.$ext';
+    final path = await _fileCh.invokeMethod<String>('save', {'name': name, 'data': r.bodyBytes, 'mime': ct});
+    m.showSnackBar(SnackBar(content: Text('Сохранено: ${path ?? name}')));
+  } catch (e) {
+    m.showSnackBar(SnackBar(content: Text('Не удалось сохранить картинку: $e')));
+  }
+}
+
+// Голос: озвучка и распознавание речи через встроенные средства Android.
+const _voiceCh = MethodChannel('freeai/voice');
+final speaking = ValueNotifier<Msg?>(null);
+
+// Текст для чтения вслух: без кода, ссылок и markdown-значков.
+String speakable(String t) {
+  t = t.replaceAll(RegExp(r'```[\s\S]*?(```|$)'), '\nКод пропущен.\n');
+  t = t.replaceAll(RegExp(r'!\[[^\]]*\]\([^)]*\)'), ' ');
+  t = t.replaceAllMapped(RegExp(r'\[([^\]]+)\]\([^)]*\)'), (m) => m[1]!);
+  t = t.replaceAll(RegExp(r'^\s*\|?[\s:|-]*-{3,}[\s:|-]*$', multiLine: true), '');
+  t = t.replaceAll(RegExp(r'https?://\S+'), 'ссылка');
+  t = t.replaceAll(RegExp(r'\s*\|\s*'), ', ');
+  t = t.replaceAll(RegExp(r'[*_#`>$~]'), '');
+  return t.replaceAll(RegExp(r'\n\s*\n+'), '\n').trim();
+}
+
+Future<void> speak(Msg m) async {
+  if (speaking.value == m) return stopSpeak();
+  final t = speakable(m.text);
+  if (t.isEmpty) return;
+  speaking.value = m;
+  try {
+    await _voiceCh.invokeMethod('speak', {'text': t});
+  } catch (_) {
+    speaking.value = null;
+  }
+}
+
+Future<void> stopSpeak() async {
+  speaking.value = null;
+  try {
+    await _voiceCh.invokeMethod('stop');
+  } catch (_) {}
+}
 
 String extForLang(String l) =>
     const {
@@ -503,6 +657,7 @@ Color pc(Prov p) => const {
       'mistral': Color(0xFFFA520F),
       'openrouter': Color(0xFF6467F2),
       'cerebras': Color(0xFF0E7C86),
+      'pollinations': Color(0xFF2EA043),
     }[p.id] ??
     Colors.primaries[p.id.hashCode.abs() % Colors.primaries.length];
 
@@ -609,6 +764,7 @@ List<Widget> para(String t, TextStyle st, {bool math = true}) {
       l = l.substring(h.end);
       s2 = st.copyWith(fontWeight: FontWeight.w800, fontSize: 17);
     }
+    l = l.replaceFirstMapped(RegExp(r'^(\s*)[-*]\s+\[([ xXхХ])\]\s+'), (m) => '${m[1]}${m[2] == ' ' ? '☐' : '☑'} ');
     l = l.replaceFirstMapped(RegExp(r'^(\s*)[-*]\s+'), (m) => '${m[1]}• ');
     spans.addAll(inl(l, s2, math: math));
     if (j < lines.length - 1) spans.add(TextSpan(text: '\n', style: s2));
