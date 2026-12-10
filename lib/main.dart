@@ -12,7 +12,6 @@ import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'code.dart';
 part 'ui.dart';
 part 'chat.dart';
 part 'settings.dart';
@@ -73,6 +72,9 @@ String sysPrompt = '';
 bool webSearch = false;
 bool showThink = true; // показывать «размышления» моделей
 bool voiceMode = false; // голосовой режим: сказанное сразу отправляется, ответ читается вслух
+bool codeMode = false; // вкладка «Код»: ИИ отвечает как агент-программист (как Claude Code / Qwen Code)
+String ghToken = ''; // GitHub Personal Access Token
+String ghRepo = ''; // репозиторий по умолчанию, owner/repo
 
 class Att {
   final String name, mime, kind;
@@ -520,6 +522,96 @@ Pal? palOf(String id) {
   return null;
 }
 
+// ---- GitHub: чтение и запись файлов репозитория через обычный REST API, токеном пользователя ----
+Map<String, String> _ghHeaders() => {
+      'Authorization': 'Bearer $ghToken',
+      'Accept': 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+
+String _ghErr(List<int> bytes) {
+  try {
+    final j = jsonDecode(utf8.decode(bytes));
+    return '${j['message'] ?? 'ошибка GitHub'}';
+  } catch (_) {
+    return 'ошибка GitHub';
+  }
+}
+
+Future<String> ghGetFile(String repo, String path, {String? branch}) async {
+  final base = 'https://api.github.com/repos/$repo/contents/$path';
+  final uri = Uri.parse(branch != null && branch.isNotEmpty ? '$base?ref=$branch' : base);
+  final r = await http.get(uri, headers: _ghHeaders());
+  if (r.statusCode != 200) throw _ghErr(r.bodyBytes);
+  final j = jsonDecode(utf8.decode(r.bodyBytes));
+  if (j is List) throw 'Это папка. Укажите путь к файлу внутри неё.';
+  final raw = (j['content'] as String).replaceAll('\n', '');
+  return j['encoding'] == 'base64' ? utf8.decode(base64Decode(raw), allowMalformed: true) : raw;
+}
+
+Future<void> ghPutFile(String repo, String path, String content, {String message = '', String? branch}) async {
+  final base = 'https://api.github.com/repos/$repo/contents/$path';
+  final getUri = Uri.parse(branch != null && branch.isNotEmpty ? '$base?ref=$branch' : base);
+  final g = await http.get(getUri, headers: _ghHeaders());
+  String? sha;
+  if (g.statusCode == 200) {
+    final j = jsonDecode(utf8.decode(g.bodyBytes));
+    if (j is Map) sha = j['sha'] as String?;
+  } else if (g.statusCode != 404) {
+    throw _ghErr(g.bodyBytes);
+  }
+  final body = {
+    'message': message.isEmpty ? 'Free AI: update $path' : message,
+    'content': base64Encode(utf8.encode(content)),
+    if (sha != null) 'sha': sha,
+    if (branch != null && branch.isNotEmpty) 'branch': branch,
+  };
+  final r = await http.put(Uri.parse(base), headers: _ghHeaders(), body: jsonEncode(body));
+  if (r.statusCode != 200 && r.statusCode != 201) throw _ghErr(r.bodyBytes);
+}
+
+// Диалог «Отправить в GitHub»: доступен и из кода ответа, и из самого сообщения.
+Future<void> pushToGithub(BuildContext ctx, String suggestedPath, String content) async {
+  if (ghToken.isEmpty) {
+    ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Сначала добавьте токен GitHub в Настройках')));
+    return;
+  }
+  final repoC = TextEditingController(text: ghRepo);
+  final pathC = TextEditingController(text: suggestedPath);
+  final msgC = TextEditingController(text: 'Free AI: обновление $suggestedPath');
+  final ok = await showDialog<bool>(
+    context: ctx,
+    builder: (d) => AlertDialog(
+      title: const Text('Отправить в GitHub'),
+      content: SingleChildScrollView(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: repoC, decoration: const InputDecoration(labelText: 'owner/repo', border: OutlineInputBorder())),
+          const SizedBox(height: 10),
+          TextField(controller: pathC, decoration: const InputDecoration(labelText: 'Путь к файлу в репозитории', border: OutlineInputBorder())),
+          const SizedBox(height: 10),
+          TextField(controller: msgC, decoration: const InputDecoration(labelText: 'Сообщение коммита', border: OutlineInputBorder())),
+        ]),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Отмена')),
+        FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('Отправить')),
+      ],
+    ),
+  );
+  if (ok != true) return;
+  final repo = repoC.text.trim(), path = pathC.text.trim().replaceFirst(RegExp(r'^/'), '');
+  if (repo.isEmpty || path.isEmpty) return;
+  final m = ScaffoldMessenger.of(ctx);
+  try {
+    await ghPutFile(repo, path, content, message: msgC.text.trim());
+    ghRepo = repo;
+    (await SharedPreferences.getInstance()).setString('gh_repo', repo);
+    m.showSnackBar(SnackBar(content: Text('Отправлено в $repo: $path')));
+  } catch (e) {
+    m.showSnackBar(SnackBar(content: Text('Не удалось отправить: $e')));
+  }
+}
+
 const _fileCh = MethodChannel('freeai/files');
 
 const fileHint =
@@ -530,7 +622,19 @@ const richHint =
     'Если пользователь просит нарисовать, сгенерировать или показать картинку, вставь её в ответ так: ![краткое описание](https://image.pollinations.ai/prompt/ПОДРОБНЫЙ%20ПРОМПТ%20НА%20АНГЛИЙСКОМ?width=1024&height=1024&seed=СЛУЧАЙНОЕ_ЧИСЛО) '
     '(пробелы в промпте заменяй на %20, seed — любое число до 9 цифр, для вертикальной картинки width=768&height=1344). Приложение само загрузит и покажет картинку. Не говори, что не умеешь рисовать.';
 
-String sysEff() => sysPrompt.isEmpty ? '$fileHint\n\n$richHint' : '$sysPrompt\n\n$fileHint\n\n$richHint';
+const codeHint =
+    'Ты сейчас во вкладке «Код» — работаешь как агент-программист, в духе Claude Code или Qwen Code. '
+    'Прежде чем писать код, кратко (1-3 пункта) опиши план: что сделаешь и из каких файлов будет состоять решение. '
+    'Затем выдай готовый, рабочий код: каждый файл отдельным блоком кода с его именем сразу после языка '
+    '(например ```python main.py), без лишних сокращений и заглушек вида "...остальной код такой же". '
+    'После кода коротко, в одно-два предложения, скажи, что делать дальше (как запустить, что установить). '
+    'Не задавай лишних уточняющих вопросов, если задачу можно выполнить и так — сделай разумные предположения сам и напиши о них одной строкой.';
+
+String sysEff() {
+  var s = sysPrompt.isEmpty ? '$fileHint\n\n$richHint' : '$sysPrompt\n\n$fileHint\n\n$richHint';
+  if (codeMode) s = '$s\n\n$codeHint';
+  return s;
+}
 
 Future<void> saveImage(BuildContext ctx, String url) async {
   final m = ScaffoldMessenger.of(ctx);
