@@ -910,6 +910,16 @@ class _ChatState extends State<Chat> {
         builder: (ctx) => SafeArea(
           child: ListView(shrinkWrap: true, children: [
             const SizedBox(height: 10),
+            ListTile(
+              leading: const Icon(Icons.terminal),
+              title: const Text('Code — агент-кодер'),
+              subtitle: const Text('как Claude Code / Qwen Code'),
+              onTap: () {
+                Navigator.pop(ctx);
+                Navigator.push(context, MaterialPageRoute(builder: (_) => const CodeScreen()));
+              },
+            ),
+            const Divider(height: 1),
             for (final p in provs)
               ListTile(
                 leading: CircleAvatar(radius: 7, backgroundColor: pc(p)),
