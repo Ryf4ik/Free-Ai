@@ -10,7 +10,7 @@ Widget md(String t, Color col, {bool live = false}) {
   for (var i = 0; i < parts.length; i++) {
     if (i.isOdd) {
       var code = parts[i];
-      var lang = '', fname = '';
+      var lang = '', fname = '', fpath = '';
       final nl = code.indexOf('\n');
       if (nl >= 0 && nl < 120) {
         final info = code.substring(0, nl).trim();
@@ -18,7 +18,10 @@ Widget md(String t, Color col, {bool live = false}) {
         final toks = info.split(RegExp(r'[\s:=,]+')).map((x) => x.replaceAll('"', '').replaceAll("'", '')).where((x) => x.isNotEmpty).toList();
         if (toks.isNotEmpty && RegExp(r'^[A-Za-z0-9+#_\-]{1,15}$').hasMatch(toks.first)) lang = toks.first.toLowerCase();
         for (final t in toks) {
-          if (RegExp(r'^[\w./\-]+\.[A-Za-z0-9]{1,6}$').hasMatch(t)) fname = t.split('/').last;
+          if (RegExp(r'^[\w./\-]+\.[A-Za-z0-9]{1,6}$').hasMatch(t)) {
+            fpath = t;
+            fname = t.split('/').last;
+          }
         }
       }
       final shown = code.trimRight();
@@ -46,6 +49,7 @@ Widget md(String t, Color col, {bool live = false}) {
                   ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Код скопирован'), duration: Duration(seconds: 1)));
                 }),
                 if (!live) btn(Icons.download_rounded, 'Файл', () => saveAndTell(ctx, fileName, shown)),
+                if (!live) btn(Icons.account_tree_outlined, 'GitHub', () => pushToGithub(ctx, fpath.isNotEmpty ? fpath : fileName, shown)),
               ]),
             ),
             Padding(
