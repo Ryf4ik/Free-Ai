@@ -37,6 +37,12 @@ class _ChatState extends State<Chat> {
     (Icons.edit_note_rounded, 'Стих или текст', 'Напиши короткий стих про осень'),
   ];
   static const ideas = ['Объясни простыми словами, как работает ИИ', 'Придумай идею для мини-проекта', 'Составь план тренировок на неделю', 'Напиши короткий стих про осень'];
+  static const codeIdeaCards = <(IconData, String, String)>[
+    (Icons.web_outlined, 'Веб-страница', 'Сделай одностраничный сайт-визитку на HTML и CSS'),
+    (Icons.bug_report_outlined, 'Найти баг', 'Вот код, который не работает. Найди ошибку и объясни её [вставьте код]'),
+    (Icons.auto_fix_high_outlined, 'Скрипт-автоматизация', 'Напиши скрипт на Python, который переименовывает файлы в папке по шаблону'),
+    (Icons.rate_review_outlined, 'Проверить код', 'Проверь этот код и предложи, как его улучшить [вставьте код]'),
+  ];
 
   @override
   void initState() {
@@ -53,6 +59,11 @@ class _ChatState extends State<Chat> {
   }
 
   void snack(String t) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+
+  Future<void> setCodeMode(bool v) async {
+    setState(() => codeMode = v);
+    (await SharedPreferences.getInstance()).setBool('codeMode', v);
+  }
 
   Future<void> load() async {
     final sp = await SharedPreferences.getInstance();
@@ -86,6 +97,9 @@ class _ChatState extends State<Chat> {
     cTime = sp.getBool('c_time') ?? false;
     showThink = sp.getBool('think') ?? true;
     voiceMode = sp.getBool('voice') ?? false;
+    codeMode = sp.getBool('codeMode') ?? false;
+    ghToken = sp.getString('gh_token') ?? '';
+    ghRepo = sp.getString('gh_repo') ?? '';
     try {
       final raw = sp.getString('chats');
       if (raw != null) chats.addAll([for (final j in jsonDecode(raw)) ChatRec.fromJson(j)]);
@@ -185,6 +199,77 @@ class _ChatState extends State<Chat> {
     final files = await openFiles();
     for (final f in files) {
       await addAtt(f.name, await f.readAsBytes(), mimeOf(f.name));
+    }
+  }
+
+  // Добавляет в сообщение файл прямо из репозитория GitHub (как контекст для ИИ).
+  Future<void> githubPull() async {
+    if (ghToken.isEmpty) {
+      snack('Сначала добавьте токен GitHub в Настройках → GitHub');
+      return;
+    }
+    final repoC = TextEditingController(text: ghRepo);
+    final pathC = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('Файл из GitHub'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(controller: repoC, decoration: const InputDecoration(labelText: 'owner/repo', border: OutlineInputBorder())),
+            const SizedBox(height: 10),
+            TextField(controller: pathC, autofocus: true, decoration: const InputDecoration(labelText: 'Путь к файлу', hintText: 'lib/main.dart', border: OutlineInputBorder())),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('Добавить')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final repo = repoC.text.trim(), path = pathC.text.trim();
+    if (repo.isEmpty || path.isEmpty) return;
+    try {
+      final text = await ghGetFile(repo, path);
+      await addAtt(path.split('/').last, Uint8List.fromList(utf8.encode(text)), mimeOf(path));
+      ghRepo = repo;
+      (await SharedPreferences.getInstance()).setString('gh_repo', repo);
+    } catch (e) {
+      snack('Не удалось получить файл: $e');
+    }
+  }
+
+  Future<void> editGithub() async {
+    final tokenC = TextEditingController(text: ghToken);
+    final repoC = TextEditingController(text: ghRepo);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('GitHub'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('Личный токен доступа (Personal Access Token) с правом Contents: Read and write к нужным репозиториям. Создать: github.com/settings/tokens', style: TextStyle(fontSize: 12)),
+            const SizedBox(height: 10),
+            TextField(controller: tokenC, obscureText: true, decoration: const InputDecoration(labelText: 'Токен', border: OutlineInputBorder())),
+            const SizedBox(height: 10),
+            TextField(controller: repoC, decoration: const InputDecoration(labelText: 'Репозиторий по умолчанию (owner/repo)', border: OutlineInputBorder())),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('Сохранить')),
+        ],
+      ),
+    );
+    if (ok == true) {
+      setState(() {
+        ghToken = tokenC.text.trim();
+        ghRepo = repoC.text.trim();
+      });
+      final sp = await SharedPreferences.getInstance();
+      sp.setString('gh_token', ghToken);
+      sp.setString('gh_repo', ghRepo);
     }
   }
 
@@ -289,12 +374,22 @@ class _ChatState extends State<Chat> {
                   child: Text('Прикрепить', style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
                 ),
                 const SizedBox(height: 16),
-                Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-                  attachBtn(Icons.photo_library_rounded, 'Фото', () => pickPhoto(ImageSource.gallery)),
-                  attachBtn(Icons.photo_camera_rounded, 'Камера', () => pickPhoto(ImageSource.camera)),
-                  attachBtn(Icons.videocam_rounded, 'Видео', pickVideo),
-                  attachBtn(Icons.insert_drive_file_rounded, 'Файл', pickFiles),
-                ]),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(children: [
+                    const SizedBox(width: 8),
+                    attachBtn(Icons.photo_library_rounded, 'Фото', () => pickPhoto(ImageSource.gallery)),
+                    const SizedBox(width: 14),
+                    attachBtn(Icons.photo_camera_rounded, 'Камера', () => pickPhoto(ImageSource.camera)),
+                    const SizedBox(width: 14),
+                    attachBtn(Icons.videocam_rounded, 'Видео', pickVideo),
+                    const SizedBox(width: 14),
+                    attachBtn(Icons.insert_drive_file_rounded, 'Файл', pickFiles),
+                    const SizedBox(width: 14),
+                    attachBtn(Icons.account_tree_outlined, 'GitHub', githubPull),
+                    const SizedBox(width: 8),
+                  ]),
+                ),
                 const SizedBox(height: 12),
                 Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                   const Text('Эта модель принимает: ', style: TextStyle(fontSize: 12)),
@@ -845,6 +940,18 @@ class _ChatState extends State<Chat> {
                 },
               ),
             ]),
+            _sec(ctx, 'GitHub', [
+              ListTile(
+                leading: const Icon(Icons.account_tree_outlined),
+                title: const Text('Токен и репозиторий'),
+                subtitle: Text(ghToken.isEmpty ? 'не настроен' : (ghRepo.isEmpty ? 'токен добавлен, репозиторий не указан' : ghRepo), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () async {
+                  await editGithub();
+                  set(() {});
+                },
+              ),
+            ]),
             _sec(ctx, 'Голос', [
               SwitchListTile(
                 secondary: const Icon(Icons.record_voice_over_outlined),
@@ -910,16 +1017,6 @@ class _ChatState extends State<Chat> {
         builder: (ctx) => SafeArea(
           child: ListView(shrinkWrap: true, children: [
             const SizedBox(height: 10),
-            ListTile(
-              leading: const Icon(Icons.terminal),
-              title: const Text('Code — агент-кодер'),
-              subtitle: const Text('как Claude Code / Qwen Code'),
-              onTap: () {
-                Navigator.pop(ctx);
-                Navigator.push(context, MaterialPageRoute(builder: (_) => const CodeScreen()));
-              },
-            ),
-            const Divider(height: 1),
             for (final p in provs)
               ListTile(
                 leading: CircleAvatar(radius: 7, backgroundColor: pc(p)),
@@ -991,6 +1088,40 @@ class _ChatState extends State<Chat> {
         ),
         IconButton(icon: const Icon(Icons.edit_square), tooltip: 'Новый чат', onPressed: newChat),
       ]),
+    );
+  }
+
+  // Вкладки режима, как у Claude Code / Qwen Code: обычный чат или агент-программист.
+  Widget modeTabs(BuildContext c) {
+    final cs = Theme.of(c).colorScheme;
+    Widget tab(bool active, IconData ic, String t, VoidCallback f) => Expanded(
+          child: InkWell(
+            onTap: f,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              padding: const EdgeInsets.symmetric(vertical: 9),
+              decoration: BoxDecoration(
+                color: active ? cs.primaryContainer.withAlpha(160) : Colors.transparent,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                Icon(ic, size: 16, color: active ? cs.primary : cs.onSurfaceVariant),
+                const SizedBox(width: 6),
+                Text(t, style: TextStyle(fontSize: 12.5, fontWeight: active ? FontWeight.w700 : FontWeight.w500, color: active ? cs.primary : cs.onSurfaceVariant)),
+              ]),
+            ),
+          ),
+        );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+      child: Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(color: cs.surfaceContainerHighest.withAlpha(90), borderRadius: BorderRadius.circular(14)),
+        child: Row(children: [
+          tab(!codeMode, Icons.chat_bubble_outline_rounded, 'Чат', () => setCodeMode(false)),
+          tab(codeMode, Icons.terminal_rounded, 'Код', () => setCodeMode(true)),
+        ]),
+      ),
     );
   }
 
@@ -1097,20 +1228,24 @@ class _ChatState extends State<Chat> {
               width: 88,
               height: 88,
               decoration: BoxDecoration(gradient: brand, shape: BoxShape.circle, boxShadow: [BoxShadow(color: brand.colors.first.withAlpha(100), blurRadius: 32, spreadRadius: 2)]),
-              child: Icon(Icons.auto_awesome, color: onBrand, size: 42),
+              child: Icon(codeMode ? Icons.terminal_rounded : Icons.auto_awesome, color: onBrand, size: 42),
             ),
           ),
           const SizedBox(height: 22),
-          Text('${_hi()}!\nЧем помочь?', textAlign: TextAlign.center, style: Theme.of(c).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800, height: 1.25)),
+          Text(codeMode ? 'Режим «Код»\nЧто собираем?' : '${_hi()}!\nЧем помочь?',
+              textAlign: TextAlign.center, style: Theme.of(c).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800, height: 1.25)),
           const SizedBox(height: 8),
-          Text(cur.key.isEmpty ? 'Добавьте бесплатный ключ ${cur.name}, чтобы начать' : 'Напишите вопрос, прикрепите файл или выберите идею',
+          Text(
+              cur.key.isEmpty
+                  ? 'Добавьте бесплатный ключ ${cur.name}, чтобы начать'
+                  : (codeMode ? 'Опишите задачу — ИИ предложит план и напишет код' : 'Напишите вопрос, прикрепите файл или выберите идею'),
               textAlign: TextAlign.center, style: TextStyle(color: cs.onSurfaceVariant)),
           const SizedBox(height: 22),
           if (cur.key.isEmpty)
             FilledButton.icon(onPressed: settings, icon: const Icon(Icons.key_rounded), label: const Text('Добавить ключ'))
           else
             Wrap(spacing: 10, runSpacing: 10, alignment: WrapAlignment.center, children: [
-              for (var i = 0; i < ideaCards.length; i++)
+              for (var i = 0; i < (codeMode ? codeIdeaCards.length : ideaCards.length); i++)
                 pop(
                   SizedBox(
                     width: (MediaQuery.of(c).size.width - 58) / 2,
@@ -1120,15 +1255,15 @@ class _ChatState extends State<Chat> {
                       child: InkWell(
                         borderRadius: BorderRadius.circular(18),
                         onTap: () {
-                          ctl.text = ideaCards[i].$3;
+                          ctl.text = codeMode ? codeIdeaCards[i].$3 : ideaCards[i].$3;
                           send();
                         },
                         child: Padding(
                           padding: const EdgeInsets.all(14),
                           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                            Icon(ideaCards[i].$1, color: cs.primary, size: 22),
+                            Icon(codeMode ? codeIdeaCards[i].$1 : ideaCards[i].$1, color: cs.primary, size: 22),
                             const SizedBox(height: 10),
-                            Text(ideaCards[i].$2, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5)),
+                            Text(codeMode ? codeIdeaCards[i].$2 : ideaCards[i].$2, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5)),
                           ]),
                         ),
                       ),
@@ -1160,7 +1295,7 @@ class _ChatState extends State<Chat> {
           gradient: LinearGradient(colors: [col, col.withAlpha(150)], begin: Alignment.topLeft, end: Alignment.bottomRight),
           shape: BoxShape.circle,
         ),
-        child: const Icon(Icons.auto_awesome, size: 14, color: Colors.white),
+        child: Icon(codeMode ? Icons.terminal_rounded : Icons.auto_awesome, size: 14, color: Colors.white),
       ),
       const SizedBox(width: 8),
       Flexible(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13))),
@@ -1193,6 +1328,7 @@ class _ChatState extends State<Chat> {
                 snack('Скопировано');
               }),
               iact(Icons.download_rounded, 'Сохранить как файл', () => saveAndTell(c, 'free_ai_${DateTime.now().millisecondsSinceEpoch ~/ 1000}.md', copy)),
+              iact(Icons.account_tree_outlined, 'Отправить в GitHub', () => pushToGithub(c, 'chat_${DateTime.now().millisecondsSinceEpoch ~/ 1000}.md', copy)),
               if (msg case final mm?)
                 ValueListenableBuilder<Msg?>(
                   valueListenable: speaking,
@@ -1310,7 +1446,7 @@ class _ChatState extends State<Chat> {
                 minLines: 1,
                 maxLines: 6,
                 textCapitalization: TextCapitalization.sentences,
-                decoration: InputDecoration(hintText: 'Спросите что угодно…', border: InputBorder.none),
+                decoration: InputDecoration(hintText: codeMode ? 'Опишите задачу для кода…' : 'Спросите что угодно…', border: InputBorder.none),
               ),
             ),
             if (!busy)
@@ -1358,6 +1494,7 @@ class _ChatState extends State<Chat> {
         child: SafeArea(
           child: Column(children: [
             header(c),
+            modeTabs(c),
             Divider(height: 1, thickness: .5, color: Theme.of(c).colorScheme.outlineVariant.withAlpha(120)),
             Expanded(
               child: Stack(children: [
